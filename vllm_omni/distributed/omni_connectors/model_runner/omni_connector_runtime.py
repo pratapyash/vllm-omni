@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import os
+import sys
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -218,6 +219,7 @@ class _OmniConnectorRuntimeMixin:
         self._custom_process_batch_func = self._load_custom_batch_func(self._custom_process_func)
         self._custom_process_payload_kwarg = self._connector_payload_kwarg(self._custom_process_func)
         self._custom_process_supports_is_finished = self._custom_process_supports_is_finished_kwarg()
+        self._prepare_custom_process_func(model_config)
         logger.debug(
             "[Stage-%s] init_omni_connectors: async_chunk=%s, custom_process_func=%s, connector=%s, func_path=%s",
             self._stage_id,
@@ -1181,6 +1183,35 @@ class _OmniConnectorRuntimeMixin:
             )
             return None
         return batch_func if callable(batch_func) else None
+
+    def _prepare_custom_process_func(self, model_config: Any) -> None:
+        """Run the payload builder's optional <builder>_prepare peer.
+
+        The peer lives in the builder's module and is called once, here,
+        before the stage serves, as prepare(model_config=..., connector_config=...)
+        with this stage's model config and its connector's config. It can
+        check its configuration and load what the builder reads. An exception
+        fails stage start. Without a peer nothing happens.
+        """
+        prepare = self._load_custom_peer_func(self._custom_process_func, "_prepare")
+        if prepare is None:
+            return
+        try:
+            prepare(model_config=model_config, connector_config=getattr(self._omni_connector, "config", None))
+        except Exception as exc:
+            raise RuntimeError(
+                f"[Stage-{self._stage_id}] prepare hook of {self._custom_process_func_path} failed: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _load_custom_peer_func(custom_process_func: Any | None, suffix: str) -> Any | None:
+        """The callable <builder><suffix> in the builder's module, or None."""
+        module = sys.modules.get(getattr(custom_process_func, "__module__", None) or "")
+        func_name = getattr(custom_process_func, "__name__", None)
+        if module is None or not func_name:
+            return None
+        peer = getattr(module, f"{func_name}{suffix}", None)
+        return peer if callable(peer) else None
 
     def _create_send_completion(self, *, request_id: str, put_key: str) -> Any:
         """Create a delivery completion; MRv2 overrides this with a ticket."""

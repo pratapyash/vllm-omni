@@ -1210,6 +1210,9 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
     # Only native GPU allocation is substituted. Runner selection, the
     # topology's capability gate and payload-builder loading remain real.
     monkeypatch.setattr(GPUModelRunner, "__init__", cpu_init)
+    # A builder's prepare peer reads the stage's checkpoints and connector,
+    # which these stand-in configs do not have.
+    monkeypatch.setattr(OmniRunnerDataPlane, "_prepare_custom_process_func", lambda self, model_config: None)
     for stage in (producer, consumer):
         processor = (
             stage.async_chunk_process_next_stage_input_func
