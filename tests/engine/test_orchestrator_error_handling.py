@@ -619,6 +619,99 @@ async def test_talker_history_scope_on_the_native_data_plane_reaches_the_thinker
             fixture.thread.join(timeout=5)
 
 
+def _speak_text_fixture(orchestrator_factory, processor: str):
+    """Text-out stage 0 -> audio stage 1 with async_chunk, both stages final."""
+    path = f"vllm_omni.model_executor.stage_input_processors.{processor}"
+    stage0 = FakeStageClient(stage_type="llm", final_output=True)
+    stage1 = FakeStageClient(stage_type="llm", final_output=True)
+    processors = [FakeOutputProcessor(), FakeOutputProcessor()]
+    fixture = orchestrator_factory(
+        [stage0, stage1],
+        output_processors=processors,
+        stage_vllm_configs=[
+            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64, custom_process_next_stage_input_func=path)),
+            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+        ],
+        async_chunk=True,
+    )
+    return fixture, stage0, processors[0]
+
+
+async def _enqueue_speak_text(
+    fixture: OrchestratorFixture, info: dict, *, request_id: str = "req-speak", thinker_params=None
+) -> None:
+    thinker_params = thinker_params or SamplingParams(max_tokens=200, min_tokens=5)
+    await _enqueue_add_request(
+        fixture,
+        request_id=request_id,
+        prompt=SimpleNamespace(
+            request_id=request_id,
+            prompt_token_ids=[1, 2],
+            resumable=False,
+            additional_information=info,
+            sampling_params=thinker_params,
+        ),
+        original_prompt={"prompt": "speak"},
+        sampling_params_list=[thinker_params, _sampling_params(max_tokens=64)],
+        final_stage_id=1,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("info", "max_tokens", "min_tokens", "text", "finish_reason"),
+    [
+        pytest.param({"speak_text": ["Say this."]}, 1, 0, "Say this.", "stop", id="speak_text"),
+        pytest.param({}, 200, 5, "Um", "length", id="reply"),
+    ],
+)
+async def test_speak_text_limits_stage0_to_one_token_and_is_the_returned_text(
+    orchestrator_factory, info, max_tokens, min_tokens, text, finish_reason
+) -> None:
+    fixture, stage0, stage0_processor = _speak_text_fixture(
+        orchestrator_factory, "text_thinker_talker.qwen2_5_omni_thinker2talker_async_chunk"
+    )
+    await _enqueue_speak_text(fixture, info)
+    await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+    submitted = stage0.add_request_calls[0][0].sampling_params
+    assert (submitted.max_tokens, submitted.min_tokens) == (max_tokens, min_tokens)
+
+    stage0_processor.request_outputs = [
+        _build_request_output("req-speak", text="Um", token_ids=[7], finish_reason="length")
+    ]
+    stage0.push_engine_core_outputs(_engine_core_outputs("req-speak-raw", 1.0))
+    output = await _get_output_message(fixture)
+    assert output.stage_id == 0
+    assert output.engine_outputs.outputs[0].text == text
+    assert output.engine_outputs.outputs[0].finish_reason == finish_reason
+
+
+@pytest.mark.asyncio
+async def test_speak_text_leaves_shared_sampling_params_alone(orchestrator_factory) -> None:
+    fixture, stage0, _ = _speak_text_fixture(
+        orchestrator_factory, "text_thinker_talker.qwen2_5_omni_thinker2talker_async_chunk"
+    )
+    shared = SamplingParams(max_tokens=200, min_tokens=5)
+    await _enqueue_speak_text(fixture, {"speak_text": ["Say this."]}, thinker_params=shared)
+    await _enqueue_speak_text(fixture, {}, request_id="req-reply", thinker_params=shared)
+    await _wait_for(lambda: len(stage0.add_request_calls) == 2)
+    speak, reply = (call[0].sampling_params for call in stage0.add_request_calls)
+    assert (speak.max_tokens, speak.min_tokens) == (1, 0)
+    assert (reply.max_tokens, reply.min_tokens) == (200, 5)
+
+
+@pytest.mark.asyncio
+async def test_speak_text_on_a_pipeline_that_does_not_read_it_fails_with_client_error(orchestrator_factory) -> None:
+    fixture, stage0, _ = _speak_text_fixture(orchestrator_factory, "qwen3_omni.thinker2talker_async_chunk")
+    await _enqueue_speak_text(fixture, {"speak_text": ["Say this."]})
+    error = await _wait_for_error_message(fixture, request_id="req-speak")
+    assert error.status_code == 400
+    assert error.fatal is False
+    assert "not supported" in error.error
+    assert stage0.add_request_calls == []
+    assert "req-speak" not in fixture.orchestrator.request_states
+
+
 @pytest.mark.asyncio
 async def test_streaming_input_to_mrv2_downstream_stage_fails_with_client_error(orchestrator_factory, tmp_path) -> None:
     """A downstream MRv2 native-data-plane stage supports turn-based requests
