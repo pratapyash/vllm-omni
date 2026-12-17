@@ -408,6 +408,63 @@ def test_admission_accepts_a_servable_talker_history_scope(info, native_talker, 
     orchestrator._check_talker_history_scope(_scoped_request(info), 0, final_stage_id)
 
 
+_PROCESSORS = "vllm_omni.model_executor.stage_input_processors"
+_SPEAKING = f"{_PROCESSORS}.text_thinker_talker.qwen2_5_omni_thinker2talker_async_chunk"
+_NOT_SPEAKING = f"{_PROCESSORS}.qwen3_omni.thinker2talker_async_chunk"
+
+
+_TALKER_64 = [SamplingParams(max_tokens=n) for n in (1, 64, 1)]
+
+
+def _speak_orchestrator(processor: str | None) -> Orchestrator:
+    orchestrator = _orchestrator()
+    orchestrator.stage_pools[0].stage_vllm_config.model_config.custom_process_next_stage_input_func = processor
+    return orchestrator
+
+
+@pytest.mark.parametrize(
+    ("text", "resumable", "processor", "final_stage_id", "match"),
+    [
+        pytest.param(["a" * 65], False, _SPEAKING, 2, "at most 64", id="too-long"),
+        pytest.param([" "], False, _SPEAKING, 2, "non-blank", id="blank"),
+        pytest.param("", False, _SPEAKING, 2, "non-blank", id="empty"),
+        pytest.param([7], False, _SPEAKING, 2, "non-blank", id="not-text"),
+        pytest.param(["a", "b"], False, _SPEAKING, 2, "one value", id="two-texts"),
+        pytest.param(["hi"], True, _SPEAKING, 2, "resumable", id="resumable"),
+        pytest.param(["hi"], False, _SPEAKING, 0, "audio output", id="text-only"),
+        pytest.param(["hi"], False, _NOT_SPEAKING, 2, "not supported", id="other-pipeline"),
+        pytest.param(["hi"], False, None, 2, "not supported", id="no-processor"),
+    ],
+)
+def test_admission_refuses_a_speak_text_it_cannot_serve(text, resumable, processor, final_stage_id, match) -> None:
+    request = _scoped_request({"speak_text": text}, resumable=resumable)
+    with pytest.raises(OmniClientError, match=match) as excinfo:
+        _speak_orchestrator(processor)._check_speak_text(request, 0, final_stage_id, _TALKER_64)
+    assert excinfo.value.status_code == 400
+
+
+@pytest.mark.parametrize("text", ["Hello.", "a" * 64])
+@pytest.mark.parametrize("wrap", [list, "".join], ids=["list", "bare"])
+def test_admission_accepts_speak_text_where_the_handoff_reads_it(text, wrap) -> None:
+    request = _scoped_request({"speak_text": wrap([text])})
+    assert _speak_orchestrator(_SPEAKING)._check_speak_text(request, 0, 2, _TALKER_64) == text
+
+
+def test_speak_text_limit_is_the_smaller_of_the_talkers_token_and_context_budgets() -> None:
+    orchestrator = _speak_orchestrator(_SPEAKING)
+    request = _scoped_request({"speak_text": "a" * 65})
+    unlimited = [SamplingParams(max_tokens=None) for _ in range(3)]
+    with pytest.raises(OmniClientError, match="65 characters.*at most 64"):  # the fake stage's max_model_len
+        orchestrator._check_speak_text(request, 0, 2, unlimited)
+    orchestrator.stage_pools[1].stage_vllm_config.model_config.max_model_len = 4096
+    orchestrator._check_speak_text(request, 0, 2, unlimited)
+
+
+def test_admission_ignores_requests_without_speak_text() -> None:
+    request = _scoped_request({"speaker": ["ethan"]})
+    assert _speak_orchestrator(None)._check_speak_text(request, 0, 0, _TALKER_64) is None
+
+
 @pytest.mark.asyncio
 async def test_prewarm_passes_a_valid_talker_history_scope_to_the_placeholder(mocker) -> None:
     orchestrator = _orchestrator()

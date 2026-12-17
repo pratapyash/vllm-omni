@@ -39,6 +39,9 @@ len(longest stop string) - 1 characters wait until they cannot start one.
 If detokenizing more ids rewrites text already released, the released text
 stays as sent and the reply continues from the length of the new text.
 
+Given text (speak_text.py): a request can carry the text to speak. All of its
+Qwen ids are then known at once and go out in chunk 0, whatever stage 0 writes.
+
 Checkpoints: the stage-0 tokenizer is the stage's own. The Talker checkpoint
 (its tokenizer, config.json and the Thinker embedding table) is the
 talker_model entry of the connector extra; stages 1 and 2 must load the same
@@ -86,6 +89,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.data_entry_keys import EmbeddingsStruct, IdsStruct, MetaStruct, OmniPayloadStruct
 from vllm_omni.model_executor.models.qwen3_tts.streaming_tokenizer import Qwen3TTSStreamingTokenizerSpec
+from vllm_omni.model_executor.stage_input_processors.speak_text import read_speak_text
 from vllm_omni.model_executor.stage_input_processors.tts_utils import (
     extract_language_from_request,
     extract_speaker_from_request,
@@ -169,6 +173,19 @@ class TextBridge:
             self.closed = True
         self.qwen_ids.extend(new)
         return new
+
+
+class GivenText:
+    """In place of TextBridge for a speak_text request: every Qwen id is known
+    from the start, and stage 0's output and stop strings add or cut nothing."""
+
+    non_prefix = 0
+
+    def __init__(self, qwen_ids: list[int]) -> None:
+        self.qwen_ids = qwen_ids
+
+    def step(self, stage0_output_ids: Sequence[int], is_finished: bool) -> list[int]:
+        return []
 
 
 @dataclass
@@ -408,7 +425,7 @@ def load_talker_resources(model: str) -> TalkerResources:
 class _HandoffState:
     layout: Layout
     # None once the request's text can no longer be bridged.
-    bridge: TextBridge | None
+    bridge: TextBridge | GivenText | None
     chunk0_sent: bool = False
 
 
@@ -450,7 +467,12 @@ def _stop_strings(request: Any) -> tuple[tuple[str, ...], bool]:
     return tuple(str(s) for s in stop), bool(getattr(params, "include_stop_str_in_output", False))
 
 
-def _new_bridge(family: str, transfer_manager: Any, talker: TalkerResources, request: Any) -> TextBridge:
+def _new_bridge(family: str, transfer_manager: Any, talker: TalkerResources, request: Any) -> TextBridge | GivenText:
+    speak_text = read_speak_text(request)
+    if speak_text is not None:
+        # Not feed(): it reads a literal "<|im_start|>" as the control id, and
+        # the Talker walks its prompt by those.
+        return GivenText(talker.spec.create_stream()._encode_text(speak_text, final=True))
     decode, is_text_id = _stage0_text_decoder(family, transfer_manager._get_model_config())
     stop, include_stop = _stop_strings(request)
     return TextBridge(decode, is_text_id, talker.spec.create_stream(), stop=stop, include_stop=include_stop)
@@ -636,6 +658,7 @@ for _processor in (
 ):
     setattr(_processor, "_requires_full_token_history", True)
     _processor.requires_token_updates = True  # type: ignore[attr-defined]
+    _processor.supports_speak_text = True  # type: ignore[attr-defined]
 del _processor
 
 # Run by the connector runtime once, before stage 0 serves.

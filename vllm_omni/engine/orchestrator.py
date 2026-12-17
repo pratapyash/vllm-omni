@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib
 import os
 import shutil
 import threading
 import time as _time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -92,8 +93,9 @@ from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
 from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
-from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
+from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID, iter_request_output_items
 from vllm_omni.model_executor.models.qwen3_omni.talker_history_scope import read_talker_history_scope
+from vllm_omni.model_executor.stage_input_processors.speak_text import read_speak_text
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.tracing import RequestTrace
 
@@ -350,6 +352,8 @@ class OrchestratorRequestState:
     final_output_stage_ids: set[int] = field(default_factory=set)
     yield_stage_id: int | None = None
     yield_stage_output: OmniRequestOutput | None = None
+    # The text the Talker speaks in place of the entry stage's output (speak_text.py).
+    speak_text: str | None = None
     finished_final_output_stage_ids: set[int] = field(default_factory=set)
     finished_stage_ids: set[int] = field(default_factory=set)
     pending_final_output: OutputMessage | None = None
@@ -2449,6 +2453,13 @@ class OrchestratorBase:
         """Route a processed output: send to frontend and/or forward."""
         req_id = output.request_id
         finished = output.finished
+        if req_state.speak_text is not None and stage_id == req_state.entry_stage_id:
+            # The request's text is what is spoken, not the entry stage's token,
+            # whose one-token limit must not read as a reply cut short.
+            for item in iter_request_output_items(output):
+                item.text = req_state.speak_text if finished else ""
+                if item.finish_reason == "length":
+                    item.finish_reason, item.stop_reason = "stop", None
         submit_ts = req_state.stage_submit_ts.get(stage_id)
         segment_finished = req_state.streaming.enabled and req_state.streaming.segment(stage_id).finished
         if req_state.trace is not None:
@@ -4193,6 +4204,44 @@ class Orchestrator(OrchestratorBase):
                 "can take only on model_runner v2 with the native MRV2 data plane"
             )
 
+    def _check_speak_text(
+        self, prompt: Any, entry_stage_id: int, final_stage_id: int, sampling_params_list: Sequence[Any]
+    ) -> str | None:
+        """The request's speak_text, or None; raise OmniClientError when this deployment cannot speak it.
+
+        Runs at admission: a pipeline whose entry stage does not read the key
+        would speak that stage's own output instead, and the Talker cuts a
+        text that is too long without an error.
+        """
+        text = read_speak_text(prompt)
+        if text is None:
+            return None
+        if final_stage_id <= entry_stage_id:
+            raise OmniClientError("speak_text needs audio output; this request stops at its entry stage")
+        entry_config, talker_config = (
+            getattr(getattr(self.stage_pools[stage_id], "stage_vllm_config", None), "model_config", None)
+            for stage_id in (entry_stage_id, entry_stage_id + 1)
+        )
+        path = getattr(entry_config, "custom_process_next_stage_input_func", None)
+        processor = None
+        if path:
+            module_path, func_name = path.rsplit(".", 1)
+            processor = getattr(importlib.import_module(module_path), func_name, None)
+        if not getattr(processor, "supports_speak_text", False):
+            raise OmniClientError("speak_text is not supported by this pipeline")
+        # The Talker spends one token per audio frame, so its token budget is
+        # also a budget of speech. One character per token is a coarse bound:
+        # it holds at the usual speaking rate of an alphabetic script, while a
+        # text in a denser script can pass it and still be cut.
+        budgets = (
+            getattr(sampling_params_list[entry_stage_id + 1], "max_tokens", None),
+            getattr(talker_config, "max_model_len", None),
+        )
+        limit = min((budget for budget in budgets if budget is not None), default=len(text))
+        if len(text) > limit:
+            raise OmniClientError(f"speak_text has {len(text)} characters; this deployment speaks at most {limit}")
+        return text
+
     def _feeds_per_sample_kv_stage(self, stage_id: int, final_stage_id: int) -> bool:
         """Whether ``stage_id`` sends one KV per sample to the diffusion stage that ends the request."""
         # Async-chunk prewarm submits the diffusion stage before the sample count is known.
@@ -4277,8 +4326,9 @@ class Orchestrator(OrchestratorBase):
 
         try:
             self._check_talker_history_scope(prompt, stage_id, final_stage_id)
+            speak_text = self._check_speak_text(prompt, stage_id, final_stage_id, sampling_params_list)
         except OmniClientError as exc:
-            logger.warning("[Orchestrator] req=%s: rejected Talker history scope: %s", request_id, exc)
+            logger.warning("[Orchestrator] req=%s: rejected Talker request: %s", request_id, exc)
             cleanup_request_artifact_dirs(artifact_dirs)
             await self._fail_request_client_error(
                 request_id,
@@ -4288,6 +4338,13 @@ class Orchestrator(OrchestratorBase):
                 error_type=exc.error_type,
             )
             return
+
+        if speak_text is not None:
+            # Stage 0 only has to run once for its process to feed the Talker.
+            # A copy: a pre-built request may share its params with others.
+            prompt.sampling_params = prompt.sampling_params.clone()
+            prompt.sampling_params.max_tokens = 1
+            prompt.sampling_params.min_tokens = 0
 
         # The stage pool fans out n > 1 on any LLM stage, but only the entry stage's samples have a consumer.
         for later_stage_id in range(stage_id + 1, min(final_stage_id, len(sampling_params_list) - 1) + 1):
@@ -4346,6 +4403,7 @@ class Orchestrator(OrchestratorBase):
             entry_stage_id=stage_id,
             final_output_stage_ids=final_output_stage_ids,
             yield_stage_id=msg.yield_stage_id,
+            speak_text=speak_text,
             request_timestamp=float(msg.request_timestamp or _time.time()),
             mm_features=getattr(prompt, "mm_features", None),
             request_artifact_dirs=set(msg.request_artifact_dirs or ()),
