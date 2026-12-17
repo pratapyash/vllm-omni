@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+from numbers import Integral
 from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
+
+from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
     from vllm.v1.sample.logits_processor import LogitsProcessors
@@ -19,6 +22,7 @@ __all__ = [
     "SamplingFeedback",
     "apply_fixed_seed_to_sampling_params",
     "get_tts_local_seed",
+    "validate_tts_local_seed",
     "clamp_prompt_ids_to_penalty_padding",
     "sanitize_min_tokens_stop_ids",
     "sanitize_sampling_params_min_tokens_stop_ids",
@@ -40,6 +44,28 @@ def get_tts_local_seed(sampling_params: Any) -> int | None:
     extra_args = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
     seed = extra_args.get("tts_local_seed") if isinstance(extra_args, dict) else None
     return int(seed) if seed is not None else None
+
+
+# The non-negative signed 64-bit integers: every one seeds a torch.Generator
+# without overflow or sign wrap-around, on every device.
+MAX_TTS_LOCAL_SEED = 2**63 - 1
+
+
+def validate_tts_local_seed(sampling_params: Any) -> None:
+    """Reject an unusable extra_args["tts_local_seed"] before the request is submitted.
+
+    The seed is applied with torch.Generator.manual_seed inside the Talker's
+    engine step, where a bad value (a string, a float, a value outside a
+    signed 64-bit integer) would fail the step for the whole batch. Raises
+    OmniClientError (HTTP 400) for this request only. None or an absent key
+    means no seed.
+    """
+    extra_args = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
+    seed = extra_args.get("tts_local_seed") if isinstance(extra_args, dict) else None
+    if seed is None:
+        return
+    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= int(seed) <= MAX_TTS_LOCAL_SEED:
+        raise OmniClientError(f"Invalid tts_local_seed {seed!r}: expected an integer in [0, {MAX_TTS_LOCAL_SEED}].")
 
 
 def apply_fixed_seed_to_sampling_params(

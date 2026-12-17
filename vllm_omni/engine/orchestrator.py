@@ -93,6 +93,7 @@ from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
 from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
+from vllm_omni.model_executor.models.qwen3_omni.talker_history_scope import read_talker_history_scope
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.tracing import RequestTrace
 
@@ -4159,6 +4160,39 @@ class Orchestrator(OrchestratorBase):
                 return stage_id
         return None
 
+    def _check_talker_history_scope(self, prompt: Any, entry_stage_id: int, final_stage_id: int) -> None:
+        """Raise OmniClientError when this deployment cannot serve the request's Talker history scope.
+
+        Runs at admission, before the entry stage does any work: the Thinker's
+        chunk-0 processor applies the scope but cannot fail a request cleanly
+        from its worker. The scope is applied only to the async-chunk handoff,
+        and a scope that shortens the Talker prompt needs the downstream stage
+        to resize its prewarmed placeholder, which only the native MRV2 data
+        plane does.
+        """
+        setting = read_talker_history_scope(prompt)
+        if setting is None or final_stage_id <= entry_stage_id:
+            return
+        if not self.async_chunk:
+            raise OmniClientError(
+                "talker_history_scope and talker_handoff_slice need async_chunk; this deployment hands the "
+                "Thinker output to the Talker in one payload"
+            )
+        if setting.scope == "full":
+            return
+        talker_stage_id = entry_stage_id + 1
+        model_config = getattr(
+            getattr(self.stage_pools[talker_stage_id], "stage_vllm_config", None), "model_config", None
+        )
+        if not uses_native_mrv2_data_plane(
+            model_config,
+            use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
+        ):
+            raise OmniClientError(
+                f"talker_history_scope {setting.scope!r} shortens the Talker prompt, which stage {talker_stage_id} "
+                "can take only on model_runner v2 with the native MRV2 data plane"
+            )
+
     def _feeds_per_sample_kv_stage(self, stage_id: int, final_stage_id: int) -> bool:
         """Whether ``stage_id`` sends one KV per sample to the diffusion stage that ends the request."""
         # Async-chunk prewarm submits the diffusion stage before the sample count is known.
@@ -4240,6 +4274,20 @@ class Orchestrator(OrchestratorBase):
                     "for that stage",
                 )
                 return
+
+        try:
+            self._check_talker_history_scope(prompt, stage_id, final_stage_id)
+        except OmniClientError as exc:
+            logger.warning("[Orchestrator] req=%s: rejected Talker history scope: %s", request_id, exc)
+            cleanup_request_artifact_dirs(artifact_dirs)
+            await self._fail_request_client_error(
+                request_id,
+                stage_id,
+                str(exc),
+                status_code=exc.status_code,
+                error_type=exc.error_type,
+            )
+            return
 
         # The stage pool fans out n > 1 on any LLM stage, but only the entry stage's samples have a consumer.
         for later_stage_id in range(stage_id + 1, min(final_stage_id, len(sampling_params_list) - 1) + 1):

@@ -934,6 +934,11 @@ class DeployConfig:
     active_stream_window: int = 0
     # Experimental local NVIDIA MPS; disabled unless a deploy explicitly opts in.
     cuda_mps: bool = False
+    # Reject a request whose additional_information speaker is not in the
+    # model's speaker table instead of letting the talker fall back to its
+    # default voice. Checked at submission, so only that request fails; a
+    # pipeline with no speaker table fails at startup.
+    strict_speaker: bool = False
     duplex_session: DuplexSessionRuntimeConfig = field(default_factory=DuplexSessionRuntimeConfig)
     speech_cache: SpeechCacheConfig = field(default_factory=SpeechCacheConfig)
     connectors: dict[str, Any] | None = None
@@ -1208,12 +1213,15 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
 
     if not isinstance(raw_dict.get("cuda_mps", False), bool):
         raise ValueError("cuda_mps must be a boolean")
+    if not isinstance(raw_dict.get("strict_speaker", False), bool):
+        raise ValueError("strict_speaker must be a boolean")
 
     # TODO (Alex): Clean this up, we should not have fallback values here
     kwargs: dict[str, Any] = {
         "speech_cache": SpeechCacheConfig(**speech_cache),
         "weight_sharing": parse_weight_sharing(raw_dict.get("weight_sharing")),
         "cuda_mps": raw_dict.get("cuda_mps", False),
+        "strict_speaker": raw_dict.get("strict_speaker", False),
         "async_chunk": raw_dict.get("async_chunk"),
         "session_mode": raw_dict.get("session_mode", "turn"),
         "model_runner": model_runner,

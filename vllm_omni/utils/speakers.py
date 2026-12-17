@@ -38,6 +38,27 @@ def validate_requested_speaker(speaker: str | None, supported_speakers: set[str]
     return normalized
 
 
+def check_prompt_speakers(prompt: Any, supported_speakers: set[str]) -> None:
+    """Reject a prompt whose additional_information speaker names an unknown voice.
+
+    The prompt is one prompt dict or a list of them, with additional_information
+    as a plain dict; any other prompt or additional_information is skipped
+    (the engine deserializes payloads and request objects before calling
+    this). A prompt that names no speaker passes: the talker uses its default
+    voice for it. Raises ValueError naming the supported speakers otherwise.
+    """
+    for item in prompt if isinstance(prompt, list) else (prompt,):
+        additional_information = item.get("additional_information") if isinstance(item, dict) else None
+        if not isinstance(additional_information, dict):
+            continue
+        speaker = additional_information.get("speaker")
+        if isinstance(speaker, (list, tuple)):
+            speaker = speaker[0] if speaker else None
+        if speaker is not None and not isinstance(speaker, str):
+            raise ValueError(f"Invalid speaker {speaker!r}: expected a string")
+        validate_requested_speaker(speaker, supported_speakers)
+
+
 def set_prompt_speaker(engine_prompt: dict[str, Any], speaker: str) -> None:
     """Record a resolved speaker on the prompt's ``additional_information``."""
     additional_information = engine_prompt.get("additional_information")

@@ -21,6 +21,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS
+from vllm_omni.distributed.omni_connectors.adapter import compute_talker_prompt_ids_length
 from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexStageRequestContext, DuplexStageSubmission
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
 from vllm_omni.engine.messages import StageSubmissionMessage
@@ -30,7 +31,8 @@ from vllm_omni.engine.orchestrator import (
     _attach_async_chunk_prewarm_payload,
     build_engine_core_request_from_tokens,
 )
-from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
+from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.plugin import JoyAIDuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import NemotronVoiceChatDuplexPlugin
@@ -352,3 +354,81 @@ async def test_duplex_session_submit_does_not_request_payload(mocker) -> None:
 
     prewarm.assert_awaited_once()
     assert prewarm.await_args.kwargs.get("attach_prewarm_payload", False) is False
+
+
+def _scope_orchestrator(*, async_chunk: bool = True, native_talker: bool = True) -> Orchestrator:
+    orchestrator = _orchestrator()
+    orchestrator.async_chunk = async_chunk
+    talker_config = orchestrator.stage_pools[1].stage_vllm_config.model_config
+    talker_config.use_v2_model_runner = native_talker
+    talker_config.supports_native_mrv2_data_plane = native_talker
+    return orchestrator
+
+
+def _scoped_request(info: dict[str, Any], *, resumable: bool = False) -> SimpleNamespace:
+    return _stage0(resumable=resumable, additional_information=serialize_additional_information(info))
+
+
+@pytest.mark.parametrize(
+    ("info", "resumable", "async_chunk", "native_talker", "match"),
+    [
+        pytest.param({"talker_history_scope": ["everything"]}, False, True, True, "must be one of", id="unknown"),
+        pytest.param({"talker_handoff_slice": ["1"]}, False, True, True, "must be true or false", id="non-bool"),
+        pytest.param({"talker_history_scope": ["reply_only"]}, True, True, True, "resumable", id="resumable"),
+        pytest.param({"talker_history_scope": ["current_turn"]}, False, False, True, "async_chunk", id="no-async"),
+        pytest.param({"talker_handoff_slice": [True]}, False, False, True, "async_chunk", id="no-async-slice"),
+        pytest.param({"talker_history_scope": ["current_turn"]}, False, True, False, "native MRV2", id="legacy-cur"),
+        pytest.param({"talker_history_scope": ["reply_only"]}, False, True, False, "native MRV2", id="legacy-reply"),
+    ],
+)
+def test_admission_refuses_a_talker_history_scope_it_cannot_serve(
+    info, resumable, async_chunk, native_talker, match
+) -> None:
+    orchestrator = _scope_orchestrator(async_chunk=async_chunk, native_talker=native_talker)
+    with pytest.raises(OmniClientError, match=match) as excinfo:
+        orchestrator._check_talker_history_scope(_scoped_request(info, resumable=resumable), 0, 2)
+    assert excinfo.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("info", "native_talker", "final_stage_id"),
+    [
+        pytest.param({}, False, 2, id="absent"),
+        pytest.param({"talker_history_scope": ["full"], "talker_handoff_slice": [False]}, False, 2, id="default"),
+        # Full history keeps the Talker prompt length, so the legacy adapter serves it.
+        pytest.param({"talker_handoff_slice": [True]}, False, 2, id="legacy-full-slice"),
+        pytest.param({"talker_history_scope": ["current_turn"]}, True, 2, id="native-current"),
+        pytest.param({"talker_history_scope": ["reply_only"], "talker_handoff_slice": [True]}, True, 2, id="native"),
+        # A text-only request never reaches the Talker.
+        pytest.param({"talker_history_scope": ["reply_only"]}, False, 0, id="text-only"),
+    ],
+)
+def test_admission_accepts_a_servable_talker_history_scope(info, native_talker, final_stage_id) -> None:
+    orchestrator = _scope_orchestrator(native_talker=native_talker)
+    orchestrator._check_talker_history_scope(_scoped_request(info), 0, final_stage_id)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_passes_a_valid_talker_history_scope_to_the_placeholder(mocker) -> None:
+    orchestrator = _orchestrator()
+    fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
+    info = {"talker_history_scope": ["current_turn"], "talker_handoff_slice": [True]}
+    prompt = _prompt(None)
+    prompt["additional_information"].update(info)
+    req_state = OrchestratorRequestState(
+        request_id="req",
+        prompt=prompt,
+        sampling_params_list=_sampling_params(),
+        final_stage_id=2,
+    )
+    entry_request = _stage0(resumable=False, additional_information=serialize_additional_information(info))
+
+    assert await orchestrator._prewarm_async_chunk_stages("req", entry_request, req_state) is True
+
+    fail.assert_not_awaited()
+    (talker,) = orchestrator.stage_pools[1].submitted
+    # The placeholder keeps the upstream prewarm size; the chunk-0 payload
+    # resizes it on the native data plane.
+    assert talker.prompt_token_ids == [0] * max(1, compute_talker_prompt_ids_length(_TOKENS))
+    # Like the speaker, the setting rides into the Talker's placeholder.
+    assert {"talker_history_scope", "talker_handoff_slice"} <= _entry_keys(talker)

@@ -1082,7 +1082,7 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             # sender/receiver state; otherwise a late old-turn put can erase a
             # newly admitted turn for the same request.
             if is_payload_finished and is_finished:
-                self.cleanup(request.request_id, external_req_id)
+                self.cleanup_sender(external_req_id)
         else:
             # R1.2 of #4855. connector.put returning False is a silent drop: no
             # exception, no retry, and the caller's `if success:` block simply
@@ -1497,6 +1497,8 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
                         and (previous_condition_seq is not None or meta.get("replace_streaming_prompt") is True)
                     )
                 try:
+                    if not was_resumable:
+                        self._check_talker_history_scope_prompt_len(payload_data, request)
                     replaced = self.update_streaming_prompt_for_condition(
                         payload_data,
                         request,
@@ -1518,6 +1520,28 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
                     # scheduler fail it.
                     self.record_receive_failure(request_id, str(exc))
                     continue
+
+    @staticmethod
+    def _check_talker_history_scope_prompt_len(payload_data: dict[str, Any], request: Request) -> None:
+        """Refuse a scoped Talker chunk 0 this adapter would prefill at the wrong length.
+
+        A Qwen3-Omni Talker history scope shortens the Talker prompt and the
+        chunk declares the new length in meta.next_stage_prompt_len. The
+        native MRV2 data plane resizes the prewarmed placeholder to it; this
+        adapter never resizes a non-resumable prompt, so a length that differs
+        from the scheduled one would misalign the prefill. Unscoped payloads
+        are not checked.
+        """
+        meta = payload_data.get("meta")
+        if not isinstance(meta, dict) or meta.get("talker_history_scope") is None:
+            return
+        prompt_len = meta.get("next_stage_prompt_len")
+        if prompt_len != request.num_prompt_tokens:
+            raise ValueError(
+                f"Talker history scope {meta['talker_history_scope']!r} needs a {prompt_len}-token Talker prompt, "
+                f"but the request was scheduled with {request.num_prompt_tokens}; the legacy chunk transfer "
+                "adapter cannot resize it (serve this stage with model_runner v2 and the native MRV2 data plane)"
+            )
 
     def _requeue_replaced_prompts(self, waiting_queue: Any, running_queue: list[Request]) -> None:
         """Move a replaced running prompt back through scheduler admission."""

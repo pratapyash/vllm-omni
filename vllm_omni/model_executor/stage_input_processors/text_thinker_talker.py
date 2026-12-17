@@ -1,0 +1,644 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Text Thinker -> Qwen3-Omni Talker async-chunk handoff.
+
+Stage 0 of the text_thinker_talker pipelines is a Thinker from another model
+family that answers in text. For the final assistant turn the Qwen3-Omni
+Talker reads only Thinker word embeddings, text_projection(embed_tokens(id))
+per token (_get_talker_assistant_parts in qwen3_omni.py), plus the tts
+bos/eos/pad rows of the same table. A prompt with no user turn therefore
+needs no Qwen3-Omni Thinker forward: this module re-tokenizes the stage-0
+reply with the Qwen BPE and sends rows of the Qwen3-Omni Thinker's
+word-embedding table.
+
+Chunk 0 follows the layout thinker2talker_async_chunk sends under Model
+Runner V2:
+
+  ids.prompt      <|im_start|> assistant newline, the reply's header
+  ids.all         ids.prompt + [q0], or ids.prompt alone for an empty reply
+  embed.prefill   E[ids.all]; the Talker builds its 9-row prompt from it
+                  (3 header rows, 4 tts_pad, tts_bos, q0 or, with no q0, a
+                  zeros row as for an empty Qwen3-Omni reply)
+  embed.decode    E[q1 .. q(n-1)], every Qwen id known after q0
+  embed.tts_*     E[tts_bos / tts_eos / tts_pad], shaped [1, 1, H]
+  meta.prefill_holds_accept_hidden is set: no row is a hidden state
+
+Later chunks carry embed.decode = E[new Qwen ids]. The Talker queues decode
+rows and takes one per step (_next_thinker_decode_text_step), so q0, which
+the prefill already consumed, must not be queued again. A stage-0 token can
+map to zero, one or several Qwen ids, so chunk 0 waits for two Qwen ids (or
+the end of the reply) to start the queue ahead of the Talker.
+
+Re-tokenizing: the stage-0 text is released incrementally, held back on an
+incomplete UTF-8 character, into Qwen3TTSStreamingTokenizer. Ids it returns
+never change, and at the end they equal tokenizing the whole reply at once.
+The spoken text is the request's output text: control ids are dropped, and
+a request-level stop string ends it (and is spoken only with
+include_stop_str_in_output). While stop strings are set, the last
+len(longest stop string) - 1 characters wait until they cannot start one.
+If detokenizing more ids rewrites text already released, the released text
+stays as sent and the reply continues from the length of the new text.
+
+Checkpoints: the stage-0 tokenizer is the stage's own. The Talker checkpoint
+(its tokenizer, config.json and the Thinker embedding table) is the
+talker_model entry of the connector extra; stages 1 and 2 must load the same
+checkpoint. Both load when stage 0 starts, through each processor's _prepare
+peer (prepare_text_thinker_handoff, called by the connector runtime before
+the stage serves), and stay cached: a missing or unreadable talker_model or
+stage-0 tokenizer fails stage start, and no request loads them.
+
+The processor never raises: on the MRv2 native data plane an exception
+poisons the stage's output worker for every request. A failure is logged
+once and affects only its request:
+
+  before chunk 0  the Talker gets an empty reply (header only) so its
+                  prefill still has a prompt; it speaks nothing
+  after chunk 0   no more text is sent; speech ends with the text sent so far
+  Talker checkpoint unreadable
+                  only when the processor runs without its _prepare peer,
+                  which loads and caches the checkpoint at stage start.
+                  Retried once when the reply ends; if it still fails, no
+                  chunk 0 can be built and the Talker gets only the finish
+                  marker, which its prefill cannot serve.
+
+Neither the payload nor its meta carries an error to the request's output,
+so the client sees the full text with short or no audio; the stage log has
+the cause.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from functools import cache, partial
+from typing import Any
+
+import torch
+from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from safetensors import safe_open
+from tokenizers import Tokenizer
+from transformers import AutoTokenizer
+from transformers.utils import cached_file
+from vllm.logger import init_logger
+
+from vllm_omni.data_entry_keys import EmbeddingsStruct, IdsStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.model_executor.models.qwen3_tts.streaming_tokenizer import Qwen3TTSStreamingTokenizerSpec
+from vllm_omni.model_executor.stage_input_processors.tts_utils import (
+    extract_language_from_request,
+    extract_speaker_from_request,
+)
+
+logger = init_logger(__name__)
+
+# Connector extra entry naming the Talker checkpoint (local path or HF repo id).
+TALKER_MODEL_KEY = "talker_model"
+# The Qwen3-Omni Thinker's word-embedding table inside the Talker checkpoint.
+EMBED_KEY = "thinker.model.embed_tokens.weight"
+_REPLACEMENT_CHAR = "\ufffd"
+_STATE_KEY = "text_thinker_talker"
+_FAILED = object()
+_DEFERRED = object()
+
+TextDecoder = tuple[Callable[[list[int]], str], Callable[[int], bool]]
+
+
+class TextBridge:
+    """One request's stage-0 ids -> Qwen ids.
+
+    decode(ids) -> str          stage-0 detokenizer over text ids
+    is_text_id(id) -> bool      False for stage-0 control and special ids
+    qwen_stream                 incremental Qwen BPE encoder,
+                                feed(text, final=bool) -> list[int]
+    stop, include_stop          the request's stop strings and
+                                include_stop_str_in_output
+    """
+
+    def __init__(
+        self,
+        decode: Callable[[list[int]], str],
+        is_text_id: Callable[[int], bool],
+        qwen_stream: Any,
+        stop: Sequence[str] = (),
+        include_stop: bool = False,
+    ) -> None:
+        self.decode = decode
+        self.is_text_id = is_text_id
+        self.qwen = qwen_stream
+        self.stop = tuple(s for s in stop if s)
+        self.include_stop = include_stop
+        self.released = ""
+        self.qwen_ids: list[int] = []
+        self.closed = False
+        self.non_prefix = 0
+
+    def _spoken(self, text: str, is_finished: bool) -> tuple[str, bool]:
+        """The text that can be released now, and whether the reply ended.
+
+        A trailing incomplete character is never released, also at the end:
+        a reply cut by max_tokens can stop inside one.
+        """
+        text = text.rstrip(_REPLACEMENT_CHAR)
+        hits = [(index, stop) for stop in self.stop if (index := text.find(stop)) >= 0]
+        if hits:
+            index, stop = min(hits)
+            return text[: index + len(stop)] if self.include_stop else text[:index], True
+        if self.stop and not self.include_stop and not is_finished:
+            hold = max(len(stop) for stop in self.stop) - 1
+            text = text[: max(0, len(text) - hold)]
+        return text, is_finished
+
+    def step(self, stage0_output_ids: Sequence[int], is_finished: bool) -> list[int]:
+        """Feed the request's full output ids so far; return the new Qwen ids."""
+        if self.closed:
+            return []
+        text = self.decode([int(t) for t in stage0_output_ids if self.is_text_id(int(t))])
+        spoken, ended = self._spoken(text, is_finished)
+        if not spoken.startswith(self.released):
+            # Detokenizing a longer id list rewrote text already released.
+            # Released ids never change, so the rewritten part stays as sent
+            # and the reply continues from the length of the new text, which
+            # is the reference for later steps even when it is shorter.
+            self.non_prefix += 1
+        delta = spoken[len(self.released) :]
+        self.released = spoken
+        new = [int(t) for t in self.qwen.feed(delta, final=ended)]
+        if ended:
+            self.closed = True
+        self.qwen_ids.extend(new)
+        return new
+
+
+@dataclass
+class TalkerChunk:
+    """Fields of one Talker payload. Chunk 0 sets every field."""
+
+    decode: torch.Tensor | None
+    prefill: torch.Tensor | None = None
+    ids_all: list[int] | None = None
+    ids_prompt: list[int] | None = None
+    tts_bos: torch.Tensor | None = None
+    tts_eos: torch.Tensor | None = None
+    tts_pad: torch.Tensor | None = None
+
+
+class Layout:
+    """Lays one request's Qwen ids out as Talker chunks.
+
+    embed(ids) -> Tensor[len(ids), H] is the embedding lookup. A reply with
+    no text at all (a Thinker that emits only its stop token) sends the
+    header alone; the Talker puts a zeros row in place of q0, as it does for
+    an empty Qwen3-Omni reply (_get_talker_assistant_parts).
+    """
+
+    def __init__(
+        self,
+        embed: Callable[[Sequence[int]], torch.Tensor],
+        prompt_ids: Sequence[int],
+        tts_ids: tuple[int, int, int],
+    ) -> None:
+        self.embed = embed
+        self.prompt_ids = list(prompt_ids)
+        self.tts_ids = tts_ids
+        self.sent = 0
+        self.started = False
+
+    def first_chunk(self, qwen_ids: Sequence[int]) -> TalkerChunk:
+        """Chunk 0 for the Qwen ids known so far; it does not advance the layout."""
+        ids_all = self.prompt_ids + list(qwen_ids[:1])
+        # [1, 1, H], the Thinker's own shape: _get_tts_embed reads a 2-D
+        # tensor as a stack of rows.
+        tts_bos, tts_eos, tts_pad = (self.embed([t]).unsqueeze(0) for t in self.tts_ids)
+        rest = list(qwen_ids[1:])
+        return TalkerChunk(
+            decode=self.embed(rest) if rest else None,
+            prefill=self.embed(ids_all),
+            ids_all=ids_all,
+            ids_prompt=list(self.prompt_ids),
+            tts_bos=tts_bos,
+            tts_eos=tts_eos,
+            tts_pad=tts_pad,
+        )
+
+    def chunk(self, qwen_ids: Sequence[int], is_finished: bool) -> TalkerChunk | None:
+        """The next chunk, or None when there is nothing to send yet."""
+        if not self.started:
+            if len(qwen_ids) < 2 and not is_finished:
+                return None
+            chunk = self.first_chunk(qwen_ids)
+            self.started = True
+        else:
+            new = list(qwen_ids[self.sent :])
+            if not new and not is_finished:
+                return None
+            chunk = TalkerChunk(decode=self.embed(new) if new else None)
+        self.sent = len(qwen_ids)
+        return chunk
+
+
+def _checkpoint_file(model: str, filename: str, revision: str | None = None) -> str:
+    """A checkpoint file from a local directory or the Hugging Face cache."""
+    path = cached_file(model, filename, revision=revision)
+    if path is None:
+        raise FileNotFoundError(f"{model} has no {filename}")
+    return path
+
+
+# ----- stage-0 text decoders, one per Thinker family --------------------------
+
+
+def _qwen2_5_omni_text_decoder(model: str, revision: str | None) -> TextDecoder:
+    """Qwen2.5-Omni: the checkpoint's Qwen BPE.
+
+    Text ids below <|endoftext|> are the Qwen3-Omni Talker's text ids too;
+    every id from there up (ChatML, audio and vision placeholders) is control.
+    """
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+    first_control_id = int(tokenizer.convert_tokens_to_ids("<|endoftext|>"))
+
+    def decode(ids: list[int]) -> str:
+        return tokenizer.decode(ids, skip_special_tokens=True)
+
+    def is_text_id(token_id: int) -> bool:
+        return 0 <= token_id < first_control_id
+
+    return decode, is_text_id
+
+
+def _voxtral_text_decoder(model: str, revision: str | None) -> TextDecoder:
+    """Voxtral: the tekken tokenizer; ids below num_special_tokens are control."""
+    tekken = MistralTokenizer.from_file(_checkpoint_file(model, "tekken.json", revision)).instruct_tokenizer.tokenizer
+    num_special_tokens = int(tekken.num_special_tokens)
+
+    def decode(ids: list[int]) -> str:
+        return tekken.decode(ids, special_token_policy=SpecialTokenPolicy.IGNORE)
+
+    def is_text_id(token_id: int) -> bool:
+        return token_id >= num_special_tokens
+
+    return decode, is_text_id
+
+
+GEMMA4_CHANNEL_OPEN = "<|channel>"
+GEMMA4_CHANNEL_CLOSE = "<channel|>"
+
+
+def without_channel_spans(ids: Sequence[int], open_id: int | None, close_id: int | None) -> list[int]:
+    """ids without any thought-channel span.
+
+    An open channel with no close yet hides everything after it: nothing is
+    spoken until the answer starts.
+    """
+    ids = list(ids)
+    if open_id is None or open_id not in ids:
+        return ids
+    visible: list[int] = []
+    index = 0
+    while index < len(ids):
+        if ids[index] == open_id:
+            if close_id is None or close_id not in ids[index + 1 :]:
+                break
+            index = ids.index(close_id, index + 1) + 1
+            continue
+        visible.append(ids[index])
+        index += 1
+    return visible
+
+
+def _gemma4_text_decoder(model: str, revision: str | None) -> TextDecoder:
+    """Gemma 4: the raw tokenizers decoder, thought channels cut.
+
+    transformers' decode runs a clean-up pass that rewrites released text
+    (" ." to "."), which breaks the prefix property TextBridge relies on.
+    The channel markers pass is_text_id so decode can cut the span.
+    """
+    tokenizer = Tokenizer.from_file(_checkpoint_file(model, "tokenizer.json", revision))
+    special = {token_id for token_id, token in tokenizer.get_added_tokens_decoder().items() if token.special}
+    open_id = tokenizer.token_to_id(GEMMA4_CHANNEL_OPEN)
+    close_id = tokenizer.token_to_id(GEMMA4_CHANNEL_CLOSE)
+    markers = {token_id for token_id in (open_id, close_id) if token_id is not None}
+
+    def decode(ids: list[int]) -> str:
+        return tokenizer.decode(without_channel_spans(ids, open_id, close_id), skip_special_tokens=True)
+
+    def is_text_id(token_id: int) -> bool:
+        return token_id not in special or token_id in markers
+
+    return decode, is_text_id
+
+
+TEXT_DECODERS: dict[str, Callable[[str, str | None], TextDecoder]] = {
+    "gemma4": _gemma4_text_decoder,
+    "qwen2_5_omni": _qwen2_5_omni_text_decoder,
+    "voxtral": _voxtral_text_decoder,
+}
+
+
+@cache
+def load_text_decoder(family: str, model: str, revision: str | None) -> TextDecoder:
+    return TEXT_DECODERS[family](model, revision)
+
+
+# ----- Talker checkpoint resources --------------------------------------------
+
+
+@dataclass(frozen=True)
+class TalkerResources:
+    spec: Qwen3TTSStreamingTokenizerSpec
+    prompt_ids: tuple[int, ...]
+    tts_ids: tuple[int, int, int]
+    embed_table: torch.Tensor
+
+    def embed(self, ids: Sequence[int]) -> torch.Tensor:
+        return self.embed_table.index_select(0, torch.as_tensor(list(ids), dtype=torch.long))
+
+
+def _load_embed_table(model: str) -> torch.Tensor:
+    index_path = cached_file(
+        model,
+        "model.safetensors.index.json",
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if index_path is None:
+        shard = "model.safetensors"
+    else:
+        with open(index_path) as f:
+            shard = json.load(f)["weight_map"][EMBED_KEY]
+    with safe_open(_checkpoint_file(model, shard), framework="pt") as f:
+        return f.get_tensor(EMBED_KEY).contiguous()
+
+
+@cache
+def load_talker_resources(model: str) -> TalkerResources:
+    """Tokenizer rules, ChatML and tts ids, and the Thinker embedding table.
+
+    Refuses a checkpoint whose ChatML ids differ from the ones its config
+    names: the Talker walks the prompt by the config's ids.
+    """
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    spec = Qwen3TTSStreamingTokenizerSpec(tokenizer.backend_tokenizer)
+    with open(_checkpoint_file(model, "config.json")) as f:
+        config = json.load(f)
+    prompt_ids = tuple(int(t) for t in spec.header_ids)
+    for key, value in (("im_start_token_id", prompt_ids[0]), ("assistant_token_id", prompt_ids[1])):
+        if config.get(key, value) != value:
+            raise ValueError(f"Talker config {key}={config[key]} but its tokenizer gives {value}")
+    embed_table = _load_embed_table(model)
+    logger.info(
+        "Loaded the Thinker embedding table %s (%s) from %s", tuple(embed_table.shape), embed_table.dtype, model
+    )
+    return TalkerResources(
+        spec=spec,
+        prompt_ids=prompt_ids,
+        tts_ids=(
+            int(config["tts_bos_token_id"]),
+            int(config["tts_eos_token_id"]),
+            int(config["tts_pad_token_id"]),
+        ),
+        embed_table=embed_table,
+    )
+
+
+# ----- the processor ----------------------------------------------------------
+
+
+@dataclass
+class _HandoffState:
+    layout: Layout
+    # None once the request's text can no longer be bridged.
+    bridge: TextBridge | None
+    chunk0_sent: bool = False
+
+
+def _talker_model_from(connector_config: Any) -> str:
+    """The talker_model entry of a connector config, with or without its extra level."""
+    raw_cfg = connector_config or {}
+    cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
+    model = cfg.get(TALKER_MODEL_KEY)
+    if not model:
+        raise ValueError(
+            f"The stage-0 connector has no {TALKER_MODEL_KEY!r} entry: set "
+            f"connectors.<name>.extra.{TALKER_MODEL_KEY} to the checkpoint stages 1 and 2 load"
+        )
+    return str(model)
+
+
+def _stage0_text_decoder(family: str, model_config: Any) -> TextDecoder:
+    stage0_model = getattr(model_config, "tokenizer", None) or model_config.model
+    return load_text_decoder(family, stage0_model, getattr(model_config, "tokenizer_revision", None))
+
+
+def prepare_text_thinker_handoff(family: str, model_config: Any, connector_config: Any) -> None:
+    """Load everything the handoff reads before the stage serves.
+
+    Raises on a missing or unreadable talker_model, a Talker checkpoint
+    whose ids disagree with its config, an unknown family or an unreadable
+    stage-0 tokenizer. The connector runtime calls it once at stage start
+    through the processors' _prepare peers below, so those fail stage start.
+    """
+    load_talker_resources(_talker_model_from(connector_config))
+    _stage0_text_decoder(family, model_config)
+
+
+def _stop_strings(request: Any) -> tuple[tuple[str, ...], bool]:
+    params = getattr(request, "sampling_params", None)
+    stop = getattr(params, "stop", None) or ()
+    if isinstance(stop, str):
+        stop = (stop,)
+    return tuple(str(s) for s in stop), bool(getattr(params, "include_stop_str_in_output", False))
+
+
+def _new_bridge(family: str, transfer_manager: Any, talker: TalkerResources, request: Any) -> TextBridge:
+    decode, is_text_id = _stage0_text_decoder(family, transfer_manager._get_model_config())
+    stop, include_stop = _stop_strings(request)
+    return TextBridge(decode, is_text_id, talker.spec.create_stream(), stop=stop, include_stop=include_stop)
+
+
+def _payload(
+    chunk: TalkerChunk,
+    is_finished: bool,
+    speaker: Any = None,
+    language: Any = None,
+) -> OmniPayloadStruct:
+    finished = torch.tensor(is_finished, dtype=torch.bool)
+    if chunk.prefill is None:
+        embed = None if chunk.decode is None else EmbeddingsStruct(decode=chunk.decode)
+        return OmniPayloadStruct(embed=embed, meta=MetaStruct(finished=finished), speaker=speaker, language=language)
+    # The Talker takes its hidden-state rows from embed.prefill; none is read
+    # because the prompt has no user turn.
+    meta = MetaStruct(finished=finished, prefill_holds_accept_hidden=True)
+    return OmniPayloadStruct(
+        embed=EmbeddingsStruct(
+            prefill=chunk.prefill,
+            decode=chunk.decode,
+            tts_bos=chunk.tts_bos,
+            tts_eos=chunk.tts_eos,
+            tts_pad=chunk.tts_pad,
+        ),
+        ids=IdsStruct(all=chunk.ids_all, prompt=chunk.ids_prompt),
+        meta=meta,
+        speaker=speaker,
+        language=language,
+    )
+
+
+def _new_state(
+    family: str,
+    transfer_manager: Any,
+    request: Any,
+    request_id: Any,
+    *,
+    last_try: bool,
+) -> _HandoffState | None:
+    """The request's state, or None when the Talker checkpoint cannot be read."""
+    try:
+        talker = load_talker_resources(_talker_model_from(getattr(transfer_manager.connector, "config", None)))
+    except Exception:
+        if last_try:
+            logger.exception(
+                "Text Thinker -> Talker handoff could not read the Talker checkpoint; "
+                "request %s sends the Talker no chunk 0",
+                request_id,
+            )
+        else:
+            logger.exception(
+                "Text Thinker -> Talker handoff could not read the Talker checkpoint for request %s; "
+                "retried when the reply ends",
+                request_id,
+            )
+        return None
+    layout = Layout(talker.embed, talker.prompt_ids, talker.tts_ids)
+    try:
+        bridge = _new_bridge(family, transfer_manager, talker, request)
+    except Exception:
+        logger.exception("Text Thinker -> Talker handoff failed for request %s; it sends an empty reply", request_id)
+        bridge = None
+    return _HandoffState(layout=layout, bridge=bridge)
+
+
+def _step(state: _HandoffState, request: Any, request_id: Any, is_finished: bool) -> OmniPayloadStruct | None:
+    bridge = state.bridge
+    if bridge is not None:
+        try:
+            bridge.step(list(request.output_token_ids or ()), is_finished)
+            chunk = state.layout.chunk(bridge.qwen_ids, is_finished)
+            payload = (
+                None
+                if chunk is None
+                else _payload(
+                    chunk,
+                    is_finished,
+                    extract_speaker_from_request(request),
+                    extract_language_from_request(request),
+                )
+            )
+        except Exception:
+            logger.exception(
+                "Text Thinker -> Talker handoff failed for request %s; it sends %s",
+                request_id,
+                "no more text" if state.chunk0_sent else "an empty reply",
+            )
+            state.bridge = None
+        else:
+            if is_finished and bridge.non_prefix:
+                logger.info(
+                    "Text Thinker reply %s rewrote released text %d time(s) while detokenizing",
+                    request_id,
+                    bridge.non_prefix,
+                )
+            if payload is not None and payload.ids is not None:
+                state.chunk0_sent = True
+            return payload
+    if state.chunk0_sent:
+        return None
+    # The Talker's prefill needs chunk 0 before the request ends: send an
+    # empty reply, which it answers with silence.
+    state.chunk0_sent = True
+    return _payload(state.layout.first_chunk([]), is_finished)
+
+
+def text_thinker2talker_async_chunk(
+    family: str,
+    transfer_manager: Any,
+    request: Any,
+    is_finished: bool,
+) -> OmniPayloadStruct | None:
+    """One step of the handoff for a Thinker of the given family.
+
+    Per-request state lives in transfer_manager.request_payload, which the
+    connector clears when the request finishes or is aborted.
+    """
+    request_id = getattr(request, "external_req_id", None)
+    try:
+        slots = transfer_manager.request_payload
+        slot = slots.get(request_id)
+        state = slot.get(_STATE_KEY) if isinstance(slot, dict) else None
+        if not isinstance(state, _HandoffState):
+            if state is _FAILED or (state is _DEFERRED and not is_finished):
+                return None
+            last_try = is_finished or state is _DEFERRED
+            state = _new_state(family, transfer_manager, request, request_id, last_try=last_try)
+            if state is None:
+                slots[request_id] = {_STATE_KEY: _FAILED if last_try else _DEFERRED}
+                return None
+            slots[request_id] = {_STATE_KEY: state}
+        return _step(state, request, request_id, is_finished)
+    except Exception:
+        # Raising here would stop the stage's native output worker for every
+        # request.
+        logger.exception("Text Thinker -> Talker handoff failed for request %s", request_id)
+        with contextlib.suppress(Exception):
+            transfer_manager.request_payload[request_id] = {_STATE_KEY: _FAILED}
+        return None
+
+
+def qwen2_5_omni_thinker2talker_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: Any,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Async-chunk processor: a Qwen2.5-Omni Thinker for the Qwen3-Omni Talker."""
+    return text_thinker2talker_async_chunk("qwen2_5_omni", transfer_manager, request, is_finished)
+
+
+def voxtral_thinker2talker_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: Any,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Async-chunk processor: a Voxtral Thinker for the Qwen3-Omni Talker."""
+    return text_thinker2talker_async_chunk("voxtral", transfer_manager, request, is_finished)
+
+
+def gemma4_thinker2talker_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: Any,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Async-chunk processor: a Gemma 4 Thinker for the Qwen3-Omni Talker."""
+    return text_thinker2talker_async_chunk("gemma4", transfer_manager, request, is_finished)
+
+
+# The handoff reads the request's full output ids every step, and a step can
+# carry no payload (a text-only stage 0 emits none). The MRv2 native data
+# plane calls the processor on such steps, with the token history included
+# after chunk 0, only when _requires_full_token_history is set; the legacy
+# scheduler path reads requires_token_updates.
+for _processor in (
+    qwen2_5_omni_thinker2talker_async_chunk,
+    voxtral_thinker2talker_async_chunk,
+    gemma4_thinker2talker_async_chunk,
+):
+    setattr(_processor, "_requires_full_token_history", True)
+    _processor.requires_token_updates = True  # type: ignore[attr-defined]
+del _processor
+
+# Run by the connector runtime once, before stage 0 serves.
+qwen2_5_omni_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "qwen2_5_omni")
+voxtral_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "voxtral")
+gemma4_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "gemma4")
