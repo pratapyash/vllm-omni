@@ -7,7 +7,7 @@ import glob
 import os
 from collections.abc import Iterable
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -21,10 +21,11 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMRoPE, SupportsMultiModal, SupportsPP
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniConditionalGenerationMixin,
 )
-from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_prefix
+from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 
 # from vllm.model_executor.models.qwen2_code2wav_dit import Qwen2Code2wav
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -41,6 +42,7 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
     Qwen2_5OmniThinkerDummyInputsBuilder,
+    Qwen2_5OmniThinkerForConditionalGeneration,
     Qwen2_5OmniThinkerMultiModalProcessor,
     Qwen2_5OmniThinkerProcessingInfo,
 )
@@ -62,6 +64,18 @@ TALKER_CODEC_BOS_TOKEN_ID = 8293
 # the reference Transformers implementation.
 SPEAKERS = ("Chelsie", "Ethan")
 DEFAULT_SPEAKER = "Chelsie"
+
+# LoRA adapters trained on the full checkpoint name the thinker LM as the HF
+# checkpoint does (thinker.model.*, thinker.lm_head.*). The thinker stage holds
+# that LM under thinker.language_model; every other thinker.* name (the audio
+# and vision towers, the vision merger) is the same in the checkpoint and in
+# this model.
+THINKER_LORA_WEIGHTS_MAPPER = WeightsMapper(
+    orig_to_new_prefix={
+        "thinker.lm_head.": "thinker.language_model.lm_head.",
+        "thinker.model.": "thinker.language_model.model.",
+    }
+)
 
 
 logger = init_logger(__name__)
@@ -89,6 +103,22 @@ def resolve_speaker(requested: object) -> str:
 class Qwen2_5OmniForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, Qwen2_5OmniConditionalGenerationMixin, CustomProcessMixin
 ):
+    # LoRA is served on the thinker stage only. vLLM checks LoRA support
+    # twice: on the class, when a stage's LoRA config is validated against the
+    # architecture, and on the built model, against the runtime SupportsLoRA
+    # protocol, before any layer is wrapped. These class attributes pass the
+    # first check; only a thinker-stage instance gets the remaining protocol
+    # members (_init_thinker_lora), so a talker or code2wav instance never
+    # passes the second. The class does not inherit SupportsLoRA because a
+    # nominal subclass passes the instance check on every stage.
+    supports_lora: ClassVar[Literal[True]] = True
+    embedding_modules: ClassVar[dict[str, str]] = {}
+    # A copy: vLLM hands this dict to the quantization config by reference.
+    packed_modules_mapping: dict[str, list[str]] = {
+        packed: list(shards)
+        for packed, shards in Qwen2_5OmniThinkerForConditionalGeneration.packed_modules_mapping.items()
+    }
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.has_preprocess = False
@@ -115,6 +145,11 @@ class Qwen2_5OmniForConditionalGeneration(
         # else-branch below, so an unset stage would otherwise build no submodule
         # at all and fail later at self.thinker.
         self.model_stage = getattr(vllm_config.model_config, "model_stage", None) or "thinker"
+        if getattr(vllm_config, "lora_config", None) is not None and self.model_stage != "thinker":
+            raise ValueError(
+                f"Qwen2.5-Omni serves LoRA on the thinker stage only, but the {self.model_stage} stage "
+                "has a LoRA config. Set the LoRA arguments on the thinker stage's deploy entry only."
+            )
         # AR forwards return tensors; only Code2Wav returns OmniOutput.
         self.mrv2_forward_returns_tensor = self.model_stage in ("thinker", "talker")
         if self.model_stage == "thinker":
@@ -129,6 +164,7 @@ class Qwen2_5OmniForConditionalGeneration(
             self.model = self.thinker
             self.talker = None
             self.token2wav = None
+            self._init_thinker_lora(thinker_config)
 
         elif self.model_stage == "talker":
             multimodal_config.skip_mm_profiling = True
@@ -201,6 +237,39 @@ class Qwen2_5OmniForConditionalGeneration(
         if hasattr(self.model, "get_language_model"):
             return self.model.get_language_model()
         return self.model
+
+    # -------------------- LoRA (thinker stage) --------------------
+    def _init_thinker_lora(self, thinker_config: Qwen2_5OmniThinkerConfig) -> None:
+        """Give a thinker-stage instance the rest of vLLM's SupportsLoRA protocol.
+
+        Instance attributes, so that only the thinker stage passes vLLM's
+        runtime supports_lora() check (see the class attributes).
+        """
+        self.is_3d_moe_weight = False
+        self.is_non_gated_moe = False
+        self.lora_skip_prefixes: list[str] = []
+        # Set by vLLM's LoRA manager when it wraps this model.
+        self.lora_manager = None
+        # The LoRA manager passes model.config to every layer it wraps.
+        self.config = thinker_config
+        # Read by the LoRA manager when it loads an adapter. Not a class
+        # attribute: vLLM applies a class-level mapper to the quantization
+        # config of every stage at load time, and this model's load_weights
+        # does its own prefix routing.
+        self.hf_to_vllm_mapper = THINKER_LORA_WEIGHTS_MAPPER
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        """Module prefixes of the thinker stage, for LoRA.
+
+        Adapters apply to the language model only: this model does not
+        declare tower/connector LoRA support, so vLLM leaves the audio and
+        vision towers and the connector unwrapped.
+        """
+        return MultiModelKeys.from_string_field(
+            language_model="thinker.language_model",
+            connector="thinker.visual.merger.",
+            tower_model=["thinker.visual.", "thinker.audio_tower."],
+        )
 
     # -------------------- Device utilities --------------------
     @staticmethod
