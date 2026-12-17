@@ -17,9 +17,6 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
     Qwen2_5OmniThinkerConfig,
 )
-from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
-    Qwen2_5OmniAudioEncoder,
-)
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalHashes
@@ -34,6 +31,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
+    Qwen2_5OmniAudioEncoder,
     Qwen2_5OmniAudioFeatureInputs,
     Qwen2_5OmniThinkerDummyInputsBuilder,
     create_qwen2_5_omni_thinker_field_factory,
