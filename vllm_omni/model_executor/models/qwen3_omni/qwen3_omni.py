@@ -75,6 +75,7 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, 
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp, ramp_decode_windows
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import to_device_nonblocking
+from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
@@ -491,6 +492,19 @@ class Qwen3OmniMoeForConditionalGeneration(
     @property
     def mtp_output_key(self) -> tuple[str, str]:
         return getattr(self, "talker_mtp_output_key", ("codes", "audio"))
+
+    @property
+    def mtp_accepts_per_row_generators(self) -> bool:
+        return bool(getattr(self, "talker_mtp_accepts_per_row_generators", False))
+
+    # Opt-in per-request seed for the residual codebooks: the Talker stage's
+    # SamplingParams.extra_args["tts_local_seed"]. MRv2 gives each seeded
+    # request its own generator and runs the predictor eagerly for a batch
+    # that holds one; batches without seeded requests keep the shared stream
+    # and the captured graph. The seed is read once per request: a streaming
+    # update that changes tts_local_seed keeps the generator of the first one.
+    # The engine validates the value at submission (validate_tts_local_seed).
+    get_mtp_seed = staticmethod(get_tts_local_seed)
 
     @property
     def mtp_graph_safe(self) -> bool:

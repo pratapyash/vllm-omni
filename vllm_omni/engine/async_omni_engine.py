@@ -40,8 +40,11 @@ from vllm_omni.engine.messages import (
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, StageRuntimeInfo
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorBase
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniInteractionPrompt, OmniSamplingParams, disable_watermarking
 from vllm_omni.tracing import capture_trace_headers
+from vllm_omni.utils.speakers import check_prompt_speakers, get_supported_speakers_from_hf_config
+from vllm_omni.worker.sampling_utils import validate_tts_local_seed
 
 logger = init_logger(__name__)
 
@@ -55,6 +58,64 @@ class AsyncOmniEngine(OmniEngineBase):
     # ---- request helpers ----
 
     _DEFAULT_MM_HASHER_ALGORITHM = "blake3"
+
+    _strict_speakers: set[str] | None = None
+
+    def _assign_stage_runtime_fields(self) -> None:
+        super()._assign_stage_runtime_fields()
+        # A strict deploy without a speaker table fails here, at startup,
+        # instead of on every request.
+        self._strict_speakers = None
+        self._strict_speaker_table()
+
+    def _strict_speaker_table(self) -> set[str] | None:
+        """Return the speakers a request may name, or None when the deploy is not strict.
+
+        The table is the union of the speaker tables of the pipeline's stages,
+        read from each stage's HF config as the serving layer reads it. It is
+        built once, when the stages are assigned.
+        """
+        if not getattr(getattr(self, "deploy_config", None), "strict_speaker", False):
+            return None
+        if self._strict_speakers is None:
+            speakers: set[str] = set()
+            for vllm_config in getattr(self, "stage_vllm_configs", None) or ():
+                hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+                if hf_config is not None:
+                    speakers |= get_supported_speakers_from_hf_config(hf_config)
+            if not speakers:
+                raise ValueError(
+                    "strict_speaker is set, but no stage of this pipeline has a speaker table "
+                    "(talker_config.speaker_id or talker_config.spk_id)."
+                )
+            self._strict_speakers = speakers
+        return self._strict_speakers
+
+    @staticmethod
+    def _check_strict_speakers(prompt: Any, speakers: set[str]) -> None:
+        """Validate the speaker of every prompt this engine submits.
+
+        Covers add_request and streaming updates for prompt dicts (one or a
+        list), their additional_information as a dict or a serialized payload,
+        and pre-built EngineCoreRequest prompts (CFG companions are built from
+        the checked prompt). Not covered: interaction messages
+        (submit_interaction), which carry no speaker, and duplex session
+        commands, which do not pass through here (the Qwen3-Omni duplex plugin
+        checks the voice against the speaker table on its own). Other prompt
+        types and additional_information values are skipped.
+        """
+        items = []
+        for item in prompt if isinstance(prompt, list) else (prompt,):
+            info = item.get("additional_information") if isinstance(item, dict) else None
+            if info is None and isinstance(item, EngineCoreRequest):
+                info = getattr(item, "additional_information", None)
+            if info is not None and not isinstance(info, dict) and hasattr(info, "entries"):
+                info = deserialize_additional_information(info)
+            items.append({"additional_information": info})
+        try:
+            check_prompt_speakers(items, speakers)
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
 
     def _resolve_mm_hasher_algorithm(self) -> str:
         """Return the MM hash algorithm configured for stage 0.
@@ -266,6 +327,17 @@ class AsyncOmniEngine(OmniEngineBase):
             effective_sampling_params_list = disable_watermarking(effective_sampling_params_list)
 
         params = effective_sampling_params_list[0]
+
+        # A bad seed would otherwise fail the Talker's engine step for the
+        # whole batch; reject it for this request only.
+        for stage_params in effective_sampling_params_list:
+            validate_tts_local_seed(stage_params)
+
+        strict_speakers = self._strict_speaker_table()
+        if strict_speakers is not None:
+            # An unknown speaker would otherwise reach the talker, which falls
+            # back to its default voice.
+            self._check_strict_speakers(prompt, strict_speakers)
 
         # Keep the original prompt for downstream stages (they need the raw
         # dict, e.g. for multi_modal_data).
