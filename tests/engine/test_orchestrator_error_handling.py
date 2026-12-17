@@ -535,6 +535,91 @@ async def test_async_chunk_prewarm_without_prompt_token_ids_fails_only_that_requ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("info", "async_chunk", "match"),
+    [
+        pytest.param({"talker_history_scope": ["last_turn"]}, True, "last_turn", id="unknown-value"),
+        # The Talker stage here runs the legacy chunk adapter, which cannot
+        # resize the Talker prompt a narrower scope needs.
+        pytest.param({"talker_history_scope": ["current_turn"]}, True, "native MRV2", id="legacy-talker"),
+        pytest.param({"talker_history_scope": ["reply_only"]}, False, "async_chunk", id="no-async-chunk"),
+    ],
+)
+async def test_unservable_talker_history_scope_fails_before_the_thinker_runs(
+    orchestrator_factory, info, async_chunk, match
+) -> None:
+    """A Talker history scope the deployment cannot serve is a client error at
+    admission: the Thinker never runs, and the client gets a 400, not a 5xx
+    once chunk 0 arrives."""
+    stage0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage1 = FakeStageClient(stage_type="llm", final_output=True)
+    orchestrator_fixture = orchestrator_factory([stage0, stage1], async_chunk=async_chunk)
+
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id="req-scope",
+            prompt=SimpleNamespace(
+                request_id="req-scope",
+                prompt_token_ids=[1, 2],
+                resumable=False,
+                additional_information=dict(info),
+            ),
+            original_prompt={"prompt": "scope"},
+            sampling_params_list=[_sampling_params(), _sampling_params()],
+            final_stage_id=1,
+        )
+
+        error_msg = await _wait_for_error_message(orchestrator_fixture, request_id="req-scope")
+        assert error_msg.fatal is False
+        assert error_msg.status_code == 400
+        assert error_msg.error_type == "BadRequestError"
+        assert error_msg.stage_id == 0
+        assert "talker_history_scope" in error_msg.error and match in error_msg.error
+
+        assert stage0.add_request_calls == []
+        assert stage1.add_request_calls == []
+        await _wait_for(lambda: "req-scope" not in orchestrator_fixture.orchestrator.request_states)
+        assert orchestrator_fixture.thread.is_alive()
+    finally:
+        if orchestrator_fixture.thread.is_alive():
+            orchestrator_fixture.request_sync_q.put_nowait(ShutdownRequestMessage())
+            orchestrator_fixture.thread.join(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_talker_history_scope_on_the_native_data_plane_reaches_the_thinker(orchestrator_factory) -> None:
+    stage0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage1 = FakeStageClient(stage_type="llm", final_output=True)
+    v1 = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
+    mrv2 = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64, use_v2_model_runner=True, supports_native_mrv2_data_plane=True)
+    )
+    fixture = orchestrator_factory([stage0, stage1], stage_vllm_configs=[v1, mrv2], async_chunk=True)
+
+    try:
+        await _enqueue_add_request(
+            fixture,
+            request_id="req-scope",
+            prompt=SimpleNamespace(
+                request_id="req-scope",
+                prompt_token_ids=[1, 2],
+                resumable=False,
+                additional_information={"talker_history_scope": ["reply_only"], "talker_handoff_slice": [True]},
+            ),
+            original_prompt={"prompt": "scope"},
+            sampling_params_list=[_sampling_params(), _sampling_params()],
+            final_stage_id=1,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        assert fixture.orchestrator.request_states.get("req-scope") is not None
+    finally:
+        if fixture.thread.is_alive():
+            fixture.request_sync_q.put_nowait(ShutdownRequestMessage())
+            fixture.thread.join(timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_streaming_input_to_mrv2_downstream_stage_fails_with_client_error(orchestrator_factory, tmp_path) -> None:
     """A downstream MRv2 native-data-plane stage supports turn-based requests
     only: a resumable (realtime) request must fail up front, not hang."""

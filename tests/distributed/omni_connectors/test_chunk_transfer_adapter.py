@@ -1034,6 +1034,40 @@ def test_load_poll_ar_keeps_generic_prompt_extension_for_non_tts_stage(build_ada
     assert request.num_prompt_tokens == 6
 
 
+@pytest.mark.parametrize(
+    ("meta", "failure"),
+    [
+        # Qwen3-Omni chunk 0 under a Talker history scope that shortens the prompt.
+        ({"talker_history_scope": "reply_only", "next_stage_prompt_len": 9}, "cannot resize"),
+        # Full history with the handoff slice keeps the prewarmed length.
+        ({"talker_history_scope": "full", "next_stage_prompt_len": 33}, None),
+        # Unscoped payloads are not checked.
+        ({"next_stage_prompt_len": 9}, None),
+        ({}, None),
+    ],
+    ids=["scoped-shorter", "scoped-same-length", "unscoped-length", "unscoped"],
+)
+def test_legacy_adapter_rejects_a_scoped_talker_prompt_it_cannot_resize(build_adapter, meta, failure) -> None:
+    adapter, connector = build_adapter(stage_id=1, model_mode="ar")
+    request = _req("req-scope", RequestStatus.WAITING_FOR_CHUNK)
+    request.prompt_token_ids = [0] * 33
+    request.num_prompt_tokens = 33
+    connector.get.return_value = ({"ids": {"prompt": [1, 2]}, "meta": dict(meta)}, 1)
+
+    assert adapter._poll_single_request(_dequeue_load_entry(adapter, request)) is True
+    adapter.requests_with_ready_chunks.add(request.request_id)
+    adapter._apply_pending_ar_prompt_updates({request.request_id: request})
+
+    failures = adapter.collect_failed_receive_request_ids()
+    if failure is None:
+        assert failures == {}
+        assert request.num_prompt_tokens == 33
+    else:
+        (message,) = failures.values()
+        assert failure in message and "native MRV2 data plane" in message
+        assert "9-token" in message and "scheduled with 33" in message
+
+
 def test_window_condition_sequence_ignores_control_only_chunks(build_adapter) -> None:
     adapter, connector = build_adapter(
         stage_id=1,

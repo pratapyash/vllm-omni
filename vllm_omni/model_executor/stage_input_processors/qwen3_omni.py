@@ -23,7 +23,19 @@ from vllm_omni.data_entry_keys import (
     to_dict,
 )
 from vllm_omni.engine import OmniEngineCoreRequest
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniTokensPrompt
+from vllm_omni.model_executor.models.qwen3_omni.talker_history_scope import (
+    TALKER_HANDOFF_SLICE_KEY,
+    TALKER_HISTORY_SCOPE_KEY,
+    ChatMLTokenIds,
+    TalkerHistoryScope,
+    parse_talker_history_scope,
+    read_talker_history_scope,
+    relabel_prompt_ids,
+    talker_prompt_len,
+    talker_read_rows,
+)
 from vllm_omni.model_executor.models.qwen3_omni.talker_rows import talker_hidden_state_rows
 from vllm_omni.model_executor.models.qwen3_omni.tool_speech import TOOL_CALL_START_TOKEN_ID, spoken_span_end
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import compute_ramp_emit, parse_chunk_ramp
@@ -100,6 +112,73 @@ def _merge_talker_prefill_rows(
     torch.where(reads_hidden.unsqueeze(-1), hidden[:rows], embed[:rows], out=merged[:rows])
     merged[rows:] = embed[rows:]
     return merged
+
+
+def _talker_history_scope(request: Any) -> TalkerHistoryScope | None:
+    """The request's Talker history scope, or None to send chunk 0 unchanged.
+
+    The orchestrator answers a malformed or unservable setting with a client
+    error at admission, before the Thinker runs (_check_talker_history_scope).
+    One that reaches the Thinker another way is logged and the request is
+    served unscoped: raising here would drop chunk 0 and leave the Talker
+    waiting for input.
+    """
+    try:
+        return read_talker_history_scope(request)
+    except ValueError as exc:
+        logger.error(
+            "thinker2talker_async_chunk: serving req=%s with the full Talker history: %s",
+            getattr(request, "external_req_id", None),
+            exc,
+        )
+        return None
+
+
+def _apply_talker_history_scope(payload: OmniPayloadStruct, request: Any, hf_config: PretrainedConfig) -> None:
+    """Apply the request's Talker history scope to its chunk-0 payload, in place.
+
+    ids.prompt gets the scope's relabel (talker_history_scope.py), which the
+    Talker's prefill reads its role tokens from. With talker_handoff_slice
+    the prefill tensors and both id lists are cut to the rows the Talker reads,
+    with one index list, so the Talker builds the same inputs from fewer rows.
+    meta.next_stage_prompt_len declares the Talker prompt length counted from
+    the same ids: the native MRV2 data plane resizes the prewarmed placeholder
+    to it before the Talker is first scheduled. A request without a scope is
+    left untouched.
+    """
+    setting = _talker_history_scope(request)
+    if setting is None:
+        return
+    ids, embed, meta = payload.ids, payload.embed, payload.meta
+    assert ids is not None and ids.prompt is not None and ids.all is not None
+    assert embed is not None and isinstance(embed.prefill, torch.Tensor) and meta is not None
+    token_ids = ChatMLTokenIds.from_config(hf_config)
+    prompt = relabel_prompt_ids(ids.prompt, setting.scope, token_ids)
+    all_ids = [int(token_id) for token_id in ids.all]
+    if setting.handoff_slice:
+        keep = talker_read_rows(prompt, len(all_ids), token_ids)
+        hidden = payload.hidden_states.output if payload.hidden_states is not None else None
+        tensors = [embed.prefill] + ([hidden] if isinstance(hidden, torch.Tensor) else [])
+        # Only a complete prefill is cut: a request that ended before its
+        # prefill did sends fewer rows than prompt ids, and the Talker then
+        # reads what it is given, as without the slice.
+        if keep is not None and all(len(prompt) <= int(t.shape[0]) <= len(all_ids) for t in tensors):
+            embed.prefill = _select_rows(embed.prefill, keep)
+            if isinstance(hidden, torch.Tensor):
+                assert payload.hidden_states is not None
+                payload.hidden_states.output = _select_rows(hidden, keep)
+            prompt = [prompt[i] for i in keep if i < len(prompt)]
+            all_ids = [all_ids[i] for i in keep]
+    ids.prompt = prompt
+    ids.all = all_ids
+    meta.next_stage_prompt_len = max(1, talker_prompt_len(prompt, token_ids))
+    meta.talker_history_scope = setting.scope
+
+
+def _select_rows(tensor: torch.Tensor, keep: list[int]) -> torch.Tensor:
+    rows = int(tensor.shape[0])
+    index = torch.tensor([i for i in keep if i < rows], dtype=torch.long, device=tensor.device)
+    return tensor.index_select(0, index)
 
 
 # Set once chunk 0 carried the first generated token taken from the prefill
@@ -623,7 +702,7 @@ def thinker2talker_async_chunk(
             if isinstance(saved, dict) and saved.get("embed", {}).get("prefill") is not None:
                 saved_prefill = saved["embed"]["prefill"]
                 saved_hidden = saved.get("hidden_states", {}).get("output")
-                return OmniPayloadStruct(
+                released = OmniPayloadStruct(
                     meta=MetaStruct(
                         finished=torch.tensor(is_finished, dtype=torch.bool),
                         decode_span=True,
@@ -644,6 +723,8 @@ def thinker2talker_async_chunk(
                     speaker=speaker,
                     language=language,
                 )
+                _apply_talker_history_scope(released, request, _get_hf_config(transfer_manager))
+                return released
 
         if not committed_ids:
             return None
@@ -725,14 +806,16 @@ def thinker2talker_async_chunk(
         # Resumable sessions keep both tensors: their later segment chunks
         # still send hidden_states.output, which the Talker concatenates.
         if not request.resumable:
+            hf_config = _get_hf_config(transfer_manager)
             payload.embed.prefill = _merge_talker_prefill_rows(
                 payload.embed.prefill,
                 payload.hidden_states.output,
                 prompt_token_ids,
-                _get_hf_config(transfer_manager),
+                hf_config,
             )
             payload.hidden_states = None
             payload.meta.prefill_holds_accept_hidden = True
+            _apply_talker_history_scope(payload, request, hf_config)
     else:
         if request.resumable:
             return _construct_thinker2talker_streaming_input_async_chunk(
@@ -894,6 +977,23 @@ def thinker2talker_full_payload(
     return payload
 
 
+def _reject_talker_history_scope(prompt: Any, index: int) -> None:
+    """Refuse a Talker history scope where it is not applied.
+
+    The scope is applied to the async-chunk handoff only
+    (thinker2talker_async_chunk); serving it at full history here would
+    ignore what the request asked for. The orchestrator already refuses such
+    a request at admission; this is the backstop for other callers.
+    """
+    p = prompt[index] if isinstance(prompt, list) and index < len(prompt) else prompt
+    info = p.get("additional_information") if isinstance(p, Mapping) else None
+    if parse_talker_history_scope(info) is not None:
+        raise OmniClientError(
+            f"additional_information[{TALKER_HISTORY_SCOPE_KEY!r}] and [{TALKER_HANDOFF_SLICE_KEY!r}] "
+            "need async_chunk; this deployment hands the Thinker output to the Talker in one payload"
+        )
+
+
 def thinker2talker_token_only(
     source_outputs: list[Any],
     prompt: OmniTokensPrompt | TextPrompt | str | None = None,
@@ -916,6 +1016,7 @@ def thinker2talker_token_only(
     """
     talker_inputs: list[OmniTokensPrompt] = []
     for i, thinker_output in enumerate(source_outputs):
+        _reject_talker_history_scope(prompt, index=i)
         output = thinker_output.outputs[0]
         req_id = str(getattr(thinker_output, "request_id", f"idx-{i}"))
         prompt_token_ids = _ensure_list(thinker_output.prompt_token_ids)

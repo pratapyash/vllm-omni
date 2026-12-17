@@ -20,8 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 from vllm import SamplingParams
-from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.request import Request
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
 
@@ -303,15 +303,27 @@ class _FakeReceiveFailureScheduler(OmniSchedulerMixin):
         self.requests = requests
         self.chunk_transfer_adapter = adapter
         self.finish_calls = []
+        self._outputs_awaiting_stage_payload = {}
 
     def finish_requests(self, req_ids, status):
         self.finish_calls.append((set(req_ids), status))
 
 
+def _request(request_id: str, client_index: int = 0) -> Request:
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        client_index=client_index,
+    )
+
+
 def test_process_chunk_receive_failures_delegates_to_finish_requests():
     request_id = "invalid-chunk"
     adapter = _FakeReceiveFailureAdapter({request_id: "prompt exceeds limit"})
-    scheduler = _FakeReceiveFailureScheduler({request_id: SimpleNamespace(request_id=request_id)}, adapter)
+    request = _request(request_id, client_index=3)
+    scheduler = _FakeReceiveFailureScheduler({request_id: request}, adapter)
 
     scheduler._process_chunk_receive_failures()
 
@@ -319,6 +331,107 @@ def test_process_chunk_receive_failures_delegates_to_finish_requests():
     finished_ids, status = scheduler.finish_calls[0]
     assert finished_ids == {request_id}
     assert getattr(status, "name", str(status)).endswith("FINISHED_ERROR")
+    # finish_requests emits nothing; the failure must still reach the caller.
+    client_index, output = scheduler._pending_input_timeout_outputs[request_id]
+    assert client_index == 3
+    assert output.request_id == request_id
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.stop_reason == "Invalid stage input: prompt exceeds limit"
+    assert request.stop_reason == output.stop_reason
+
+
+def test_receive_failure_error_output_replaces_the_synthesized_abort():
+    request_id = "invalid-chunk"
+    adapter = _FakeReceiveFailureAdapter({request_id: "prompt exceeds limit"})
+    scheduler = _FakeReceiveFailureScheduler({request_id: _request(request_id)}, adapter)
+    scheduler._process_chunk_receive_failures()
+    scheduler.finished_req_ids_dict = {0: {request_id}}
+
+    engine_core_outputs: dict[int, EngineCoreOutputs] = {}
+    scheduler._attach_finished_request_sets(engine_core_outputs, synthesize_abort_outputs=True)
+
+    (output,) = engine_core_outputs[0].outputs
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.stop_reason == "Invalid stage input: prompt exceeds limit"
+    assert engine_core_outputs[0].finished_requests == {request_id}
+
+
+def test_process_chunk_receive_failures_skips_freed_requests():
+    adapter = _FakeReceiveFailureAdapter({"gone": "prompt exceeds limit"})
+    scheduler = _FakeReceiveFailureScheduler({}, adapter)
+
+    scheduler._process_chunk_receive_failures()
+
+    assert scheduler.finish_calls == []
+    assert not getattr(scheduler, "_pending_input_timeout_outputs", None)
+
+
+def test_process_chunk_receive_failures_skips_finished_requests():
+    # A request that finished before its failure was collected keeps its own
+    # terminal output; no ERROR is queued and it is not finished twice.
+    request = _request("done")
+    request.status = RequestStatus.FINISHED_STOPPED
+    adapter = _FakeReceiveFailureAdapter({"done": "prompt exceeds limit"})
+    scheduler = _FakeReceiveFailureScheduler({"done": request}, adapter)
+
+    scheduler._process_chunk_receive_failures()
+
+    assert scheduler.finish_calls == []
+    assert not getattr(scheduler, "_pending_input_timeout_outputs", None)
+    assert request.stop_reason is None
+
+
+def _queue_receive_failure(request_id: str) -> OmniSchedulerMixin:
+    scheduler = _FakeReceiveFailureScheduler(
+        {request_id: _request(request_id)}, _FakeReceiveFailureAdapter({request_id: "prompt exceeds limit"})
+    )
+    scheduler._process_chunk_receive_failures()
+    return scheduler
+
+
+def _queue_input_timeout(request_id: str) -> OmniSchedulerMixin:
+    scheduler = _FakeScheduler({request_id: _request(request_id)}, _FakeCoordinator({request_id}))
+    scheduler._process_pending_input_timeouts()
+    return scheduler
+
+
+@pytest.mark.parametrize("synthesize_abort_outputs", [False, True])
+@pytest.mark.parametrize(
+    ("queue", "reason"),
+    [(_queue_receive_failure, "Invalid stage input"), (_queue_input_timeout, "connector input")],
+    ids=["receive-failure", "input-timeout"],
+)
+def test_error_finish_survives_another_output_in_the_same_step(queue, reason, synthesize_abort_outputs):
+    # The step already carries an unfinished output for the request (tokens of
+    # a step scheduled before the failure). That output must end the request
+    # with the ERROR, not be the request's last word.
+    scheduler = queue("r")
+    scheduler.finished_req_ids_dict = {0: {"r"}}
+    tokens = EngineCoreOutput("r", [7])
+    engine_core_outputs = {0: EngineCoreOutputs(outputs=[tokens])}
+
+    scheduler._attach_finished_request_sets(engine_core_outputs, synthesize_abort_outputs=synthesize_abort_outputs)
+
+    (output,) = engine_core_outputs[0].outputs
+    assert output is tokens and output.new_token_ids == [7]
+    assert output.finish_reason == FinishReason.ERROR
+    assert reason in output.stop_reason
+    assert engine_core_outputs[0].finished_requests == {"r"}
+
+
+@pytest.mark.parametrize(
+    "queue", [_queue_receive_failure, _queue_input_timeout], ids=["receive-failure", "input-timeout"]
+)
+def test_error_finish_keeps_an_output_that_already_ends_the_request(queue):
+    scheduler = queue("r")
+    scheduler.finished_req_ids_dict = {0: {"r"}}
+    stopped = EngineCoreOutput("r", [7], finish_reason=FinishReason.STOP)
+    engine_core_outputs = {0: EngineCoreOutputs(outputs=[stopped])}
+
+    scheduler._attach_finished_request_sets(engine_core_outputs, synthesize_abort_outputs=True)
+
+    (output,) = engine_core_outputs[0].outputs
+    assert output.finish_reason == FinishReason.STOP
 
 
 # --- R1.4: VLLM_OMNI_INPUT_WAIT_TIMEOUT_S is parsed at import time, so each of

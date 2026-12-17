@@ -662,7 +662,12 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if collector is None:
             return
         failures = collector()
-        present_ids = {request_id for request_id in failures if request_id in self.requests}
+        # A request that already finished keeps its own terminal output.
+        present_ids = {
+            request_id
+            for request_id in failures
+            if request_id in self.requests and not self.requests[request_id].is_finished()
+        }
         if not present_ids:
             return
         logger.error(
@@ -670,6 +675,27 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             len(present_ids),
             {request_id: failures[request_id] for request_id in sorted(present_ids)},
         )
+        # finish_requests emits no output. Without an explicit ERROR an AR
+        # stage reports the request as aborted, which the orchestrator does not
+        # surface for a stage that is not the final output (see
+        # _log_failed_chunk_sends), so the client would wait for its own
+        # deadline. Same pattern as _finish_input_timeout_requests.
+        pending = getattr(self, "_pending_input_timeout_outputs", None)
+        if pending is None:
+            pending = self._pending_input_timeout_outputs = {}
+        for request_id in present_ids:
+            request = self.requests[request_id]
+            reason = f"Invalid stage input: {failures[request_id]}"
+            request.stop_reason = reason
+            pending[request_id] = (
+                request.client_index,
+                OmniEngineCoreOutput(
+                    request_id=request_id,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.ERROR,
+                    stop_reason=reason,
+                ),
+            )
         self.finish_requests(present_ids, RequestStatus.FINISHED_ERROR)
 
     def _restore_omni_wait_queues(self) -> None:
@@ -1152,8 +1178,17 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if pending:
             for client_index, error_output in pending.values():
                 output = engine_core_outputs.setdefault(client_index, EngineCoreOutputs())
-                if not any(item.request_id == error_output.request_id for item in output.outputs):
+                same_request = [item for item in output.outputs if item.request_id == error_output.request_id]
+                if not same_request:
                     output.outputs.append(error_output)
+                    continue
+                # The step already produced an output for this request (e.g.
+                # tokens from a step scheduled before the failure). Make that
+                # output carry the ERROR finish rather than dropping it, unless
+                # it already ends the request.
+                if all(item.finish_reason is None for item in same_request):
+                    same_request[-1].finish_reason = FinishReason.ERROR
+                    same_request[-1].stop_reason = error_output.stop_reason
             pending.clear()
 
         # Emit held run outputs once their payload arrives.
