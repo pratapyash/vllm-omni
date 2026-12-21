@@ -410,7 +410,7 @@ def test_admission_accepts_a_servable_talker_history_scope(info, native_talker, 
 
 _PROCESSORS = "vllm_omni.model_executor.stage_input_processors"
 _SPEAKING = f"{_PROCESSORS}.text_thinker_talker.qwen2_5_omni_thinker2talker_async_chunk"
-_NOT_SPEAKING = f"{_PROCESSORS}.qwen3_omni.thinker2talker_async_chunk"
+_NOT_SPEAKING = f"{_PROCESSORS}.qwen3_omni.thinker2talker_full_payload"
 
 
 _TALKER_64 = [SamplingParams(max_tokens=n) for n in (1, 64, 1)]
