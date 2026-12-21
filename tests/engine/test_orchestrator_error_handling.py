@@ -702,7 +702,7 @@ async def test_speak_text_leaves_shared_sampling_params_alone(orchestrator_facto
 
 @pytest.mark.asyncio
 async def test_speak_text_on_a_pipeline_that_does_not_read_it_fails_with_client_error(orchestrator_factory) -> None:
-    fixture, stage0, _ = _speak_text_fixture(orchestrator_factory, "qwen3_omni.thinker2talker_async_chunk")
+    fixture, stage0, _ = _speak_text_fixture(orchestrator_factory, "qwen3_omni.thinker2talker_full_payload")
     await _enqueue_speak_text(fixture, {"speak_text": ["Say this."]})
     error = await _wait_for_error_message(fixture, request_id="req-speak")
     assert error.status_code == 400

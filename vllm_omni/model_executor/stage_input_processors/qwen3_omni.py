@@ -39,6 +39,8 @@ from vllm_omni.model_executor.models.qwen3_omni.talker_history_scope import (
 from vllm_omni.model_executor.models.qwen3_omni.talker_rows import talker_hidden_state_rows
 from vllm_omni.model_executor.models.qwen3_omni.tool_speech import TOOL_CALL_START_TOKEN_ID, spoken_span_end
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import compute_ramp_emit, parse_chunk_ramp
+from vllm_omni.model_executor.stage_input_processors.speak_text import read_speak_text
+from vllm_omni.model_executor.stage_input_processors.text_thinker_talker import load_talker_resources
 from vllm_omni.model_executor.stage_input_processors.tts_utils import (
     extract_language_from_prompt,
     extract_language_from_request,
@@ -651,6 +653,27 @@ def thinker2talker_async_chunk(
     speaker = extract_speaker_from_request(request)
     language = extract_language_from_request(request)
 
+    if not decode_span:
+        speak_text = _speak_text(request)
+        if speak_text is not None and thinker_hid is not None:
+            try:
+                return _speak_text_chunk(
+                    transfer_manager,
+                    request,
+                    chunk_id,
+                    thinker_emb,
+                    thinker_hid,
+                    is_finished,
+                    speak_text,
+                    speaker,
+                    language,
+                )
+            except Exception:
+                # Raising would stop the stage's output worker for every
+                # request. The stock path below then hands the Talker the
+                # Thinker's own one-token reply.
+                logger.exception("thinker2talker_async_chunk: speak_text failed for req=%s", request_id)
+
     if is_committed_decode_span:
         if thinker_emb.shape[0] != len(committed_ids):
             raise RuntimeError(
@@ -869,6 +892,97 @@ def thinker2talker_async_chunk(
             language=language,
         )
     return payload
+
+
+# ----- given text (speak_text.py) ---------------------------------------------
+#
+# A speak_text request runs the Thinker over its prompt for one token (the
+# orchestrator sets max_tokens=1). Chunk 0 then carries the Thinker's own
+# prompt rows, as for a reply, and in place of the reply's embeddings the
+# rows of the given text's Qwen ids from the Thinker's word-embedding table:
+# for the assistant turn the Talker reads only those rows. The layout is the
+# one text_thinker_talker sends: q0 ends the prefill, q1.. go out as decode
+# rows in the same chunk, and the Thinker's one sampled token is not spoken.
+# The table, about 0.6 GB for the 30B, loads once at stage start through
+# thinker2talker_async_chunk_prepare. Only the non-speculative Thinker path
+# reads the key: a committed decode span (MTP) still speaks the Thinker reply.
+
+
+def _speak_text(request: Any) -> str | None:
+    """The request's speak_text, or None. Admission already refused a bad value."""
+    try:
+        return read_speak_text(request)
+    except OmniClientError as exc:
+        logger.error(
+            "thinker2talker_async_chunk: req=%s speak_text ignored: %s", getattr(request, "external_req_id", None), exc
+        )
+        return None
+
+
+def _thinker_checkpoint(transfer_manager: Any) -> tuple[str, str | None]:
+    model_config = transfer_manager._get_model_config()
+    return str(model_config.model), getattr(model_config, "revision", None)
+
+
+def _speak_text_chunk(
+    transfer_manager: Any,
+    request: Any,
+    chunk_id: int,
+    thinker_emb: torch.Tensor,
+    thinker_hid: torch.Tensor,
+    is_finished: bool,
+    speak_text: str,
+    speaker: Any,
+    language: Any,
+) -> OmniPayloadStruct | None:
+    """One step of a speak_text request: chunk 0 once the prompt is complete, then only the finish."""
+    request_id = request.external_req_id
+    finished = torch.tensor(is_finished, dtype=torch.bool)
+    if chunk_id > 0:
+        return OmniPayloadStruct(meta=MetaStruct(finished=finished)) if is_finished else None
+    prompt_ids = _ensure_list(request.prompt_token_ids)
+    embed, hidden = thinker_emb.detach().cpu(), thinker_hid.detach().cpu()
+    held = transfer_manager.request_payload.pop(request_id, None)
+    if isinstance(held, dict) and "embed" in held:
+        embed = torch.cat((held["embed"]["prefill"], embed), dim=0)
+        hidden = torch.cat((held["hidden_states"]["output"], hidden), dim=0)
+    if embed.shape[0] < len(prompt_ids) and not is_finished:
+        # A chunked prefill: hold the rows until the prompt is complete.
+        transfer_manager.request_payload[request_id] = {"embed": {"prefill": embed}, "hidden_states": {"output": hidden}}
+        return None
+    rows = min(embed.shape[0], hidden.shape[0], len(prompt_ids))
+    talker = load_talker_resources(*_thinker_checkpoint(transfer_manager))
+    # Not feed(): it reads a literal "<|im_start|>" as the control id.
+    qwen_ids = [int(t) for t in talker.spec.create_stream()._encode_text(speak_text, final=True)]
+    hf_config = _get_hf_config(transfer_manager)
+    reply = talker.embed(qwen_ids).to(embed.dtype)
+    prefill = _merge_talker_prefill_rows(
+        torch.cat((embed[:rows], reply[:1]), dim=0), hidden[:rows], prompt_ids, hf_config
+    )
+    tts_bos, tts_eos, tts_pad = (talker.embed([t]).to(embed.dtype).unsqueeze(0) for t in talker.tts_ids)
+    payload = OmniPayloadStruct(
+        embed=EmbeddingsStruct(
+            prefill=prefill,
+            decode=reply[1:] if len(qwen_ids) > 1 else None,
+            tts_bos=tts_bos,
+            tts_eos=tts_eos,
+            tts_pad=tts_pad,
+        ),
+        ids=IdsStruct(all=prompt_ids[:rows] + qwen_ids[:1], prompt=prompt_ids[:rows]),
+        meta=MetaStruct(finished=finished, prefill_holds_accept_hidden=True),
+        speaker=speaker,
+        language=language,
+    )
+    _apply_talker_history_scope(payload, request, hf_config)
+    return payload
+
+
+def thinker2talker_async_chunk_prepare(model_config: Any, connector_config: Any = None) -> None:
+    """Load the Thinker embedding table and tokenizer speak_text reads, before stage 0 serves."""
+    load_talker_resources(str(model_config.model), getattr(model_config, "revision", None))
+
+
+thinker2talker_async_chunk.supports_speak_text = True  # type: ignore[attr-defined]
 
 
 def thinker2talker_full_payload(

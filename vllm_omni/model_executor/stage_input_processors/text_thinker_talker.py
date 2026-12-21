@@ -372,10 +372,11 @@ class TalkerResources:
         return self.embed_table.index_select(0, torch.as_tensor(list(ids), dtype=torch.long))
 
 
-def _load_embed_table(model: str) -> torch.Tensor:
+def _load_embed_table(model: str, revision: str | None = None) -> torch.Tensor:
     index_path = cached_file(
         model,
         "model.safetensors.index.json",
+        revision=revision,
         _raise_exceptions_for_missing_entries=False,
     )
     if index_path is None:
@@ -383,26 +384,26 @@ def _load_embed_table(model: str) -> torch.Tensor:
     else:
         with open(index_path) as f:
             shard = json.load(f)["weight_map"][EMBED_KEY]
-    with safe_open(_checkpoint_file(model, shard), framework="pt") as f:
+    with safe_open(_checkpoint_file(model, shard, revision), framework="pt") as f:
         return f.get_tensor(EMBED_KEY).contiguous()
 
 
 @cache
-def load_talker_resources(model: str) -> TalkerResources:
+def load_talker_resources(model: str, revision: str | None = None) -> TalkerResources:
     """Tokenizer rules, ChatML and tts ids, and the Thinker embedding table.
 
     Refuses a checkpoint whose ChatML ids differ from the ones its config
     names: the Talker walks the prompt by the config's ids.
     """
-    tokenizer = AutoTokenizer.from_pretrained(model)
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
     spec = Qwen3TTSStreamingTokenizerSpec(tokenizer.backend_tokenizer)
-    with open(_checkpoint_file(model, "config.json")) as f:
+    with open(_checkpoint_file(model, "config.json", revision)) as f:
         config = json.load(f)
     prompt_ids = tuple(int(t) for t in spec.header_ids)
     for key, value in (("im_start_token_id", prompt_ids[0]), ("assistant_token_id", prompt_ids[1])):
         if config.get(key, value) != value:
             raise ValueError(f"Talker config {key}={config[key]} but its tokenizer gives {value}")
-    embed_table = _load_embed_table(model)
+    embed_table = _load_embed_table(model, revision)
     logger.info(
         "Loaded the Thinker embedding table %s (%s) from %s", tuple(embed_table.shape), embed_table.dtype, model
     )
