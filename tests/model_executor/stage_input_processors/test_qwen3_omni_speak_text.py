@@ -96,7 +96,7 @@ class _Manager:
         return self.model_config
 
 
-def _request(output_token_ids, info):
+def _request(output_token_ids, info, max_tokens=1):
     return SimpleNamespace(
         external_req_id="r",
         prompt_token_ids=list(PROMPT),
@@ -107,7 +107,8 @@ def _request(output_token_ids, info):
         resumable=False,
         num_computed_tokens=len(PROMPT),
         additional_information=serialize_additional_information(info),
-        sampling_params=SimpleNamespace(all_stop_token_ids={IM_END}, max_tokens=1),
+        # A speak_text request runs the Thinker for one token (the orchestrator sets max_tokens=1).
+        sampling_params=SimpleNamespace(all_stop_token_ids={IM_END}, max_tokens=max_tokens),
     )
 
 
@@ -170,7 +171,7 @@ def test_chunk0_matches_the_prefill_of_a_reply_that_starts_with_the_text(loaded)
     reply = q3.thinker2talker_async_chunk(
         _Manager(),
         _output(embed, hidden, sampled=TABLE[TEXT_IDS[:1]]),
-        _request([TEXT_IDS[0]], reply_info),
+        _request([TEXT_IDS[0]], reply_info, max_tokens=64),
         is_finished=False,
     )
     assert reply.ids.all == speak.ids.all
