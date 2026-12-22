@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""LoRA on the Qwen2.5-Omni thinker stage.
+"""LoRA on the Qwen2.5-Omni thinker and talker stages.
 
 The staged wrapper is built through its real constructor with a tiny thinker
 made of vLLM linear layers, then handed to vLLM's own LoRA runner path
@@ -30,6 +30,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 from vllm_omni.model_executor.models.qwen2_5_omni import qwen2_5_omni
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
+    TALKER_LORA_WEIGHTS_MAPPER,
     THINKER_LORA_WEIGHTS_MAPPER,
     Qwen2_5OmniForConditionalGeneration,
 )
@@ -114,17 +115,16 @@ def test_packed_modules_mapping_matches_the_thinker() -> None:
     assert mapping is not Qwen2_5OmniThinkerForConditionalGeneration.packed_modules_mapping
 
 
-def test_only_the_thinker_stage_supports_lora(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_thinker_and_talker_stages_support_lora(monkeypatch: pytest.MonkeyPatch) -> None:
     thinker = _build(monkeypatch, "thinker")
     talker = _build(monkeypatch, "talker")
     code2wav = _build(monkeypatch, "code2wav")
 
     assert supports_lora(thinker)
-    assert not supports_lora(talker)
+    assert supports_lora(talker)
     assert not supports_lora(code2wav)
-    for model in (talker, code2wav):
-        with pytest.raises(ValueError, match="does not support LoRA"):
-            object.__new__(LoRAModelRunnerMixin).load_lora_model(model, model.vllm_config, torch.device("cpu"))
+    with pytest.raises(ValueError, match="does not support LoRA"):
+        object.__new__(LoRAModelRunnerMixin).load_lora_model(code2wav, code2wav.vllm_config, torch.device("cpu"))
 
 
 def test_thinker_stage_lora_surface(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,7 +136,8 @@ def test_thinker_stage_lora_surface(monkeypatch: pytest.MonkeyPatch) -> None:
     assert model.config is vllm_config.model_config.hf_config.thinker_config
     assert model.hf_to_vllm_mapper is THINKER_LORA_WEIGHTS_MAPPER
     assert model.lora_manager is None
-    assert model.lora_skip_prefixes == []
+    # A full-checkpoint adapter also carries talker keys; the thinker skips them.
+    assert model.lora_skip_prefixes == ["talker.", "token2wav."]
     assert model.is_3d_moe_weight is False
     assert model.is_non_gated_moe is False
     assert model.embedding_modules == {}
@@ -148,10 +149,29 @@ def test_thinker_stage_lora_surface(monkeypatch: pytest.MonkeyPatch) -> None:
     assert model.supports_tower_connector_lora is False
 
 
-@pytest.mark.parametrize("stage", ["talker", "code2wav"])
-def test_lora_config_on_a_downstream_stage_is_rejected(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
-    with pytest.raises(ValueError, match=f"thinker stage only, but the {stage} stage"):
-        _build(monkeypatch, stage, lora_config=LoRAConfig(max_lora_rank=_RANK))
+def test_lora_config_on_the_code2wav_stage_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="the code2wav stage has a LoRA config"):
+        _build(monkeypatch, "code2wav", lora_config=LoRAConfig(max_lora_rank=_RANK))
+
+
+def test_talker_stage_lora_surface(monkeypatch: pytest.MonkeyPatch) -> None:
+    vllm_config = _vllm_config("talker")
+    monkeypatch.setattr(qwen2_5_omni, "init_vllm_registered_model", lambda **kwargs: _StubChild())
+    monkeypatch.setattr(Qwen2_5OmniForConditionalGeneration, "_init_special_tokens_embeddings", lambda self: None)
+    model = Qwen2_5OmniForConditionalGeneration(vllm_config=vllm_config)
+
+    assert model.config is vllm_config.model_config.hf_config.talker_config
+    assert model.hf_to_vllm_mapper is TALKER_LORA_WEIGHTS_MAPPER
+    assert model.lora_manager is None
+    assert model.lora_skip_prefixes == ["thinker.", "token2wav."]
+    assert model.is_3d_moe_weight is False
+    # embed_tokens also runs in the talker preprocess, and the codec head is
+    # the LM head: neither takes LoRA.
+    assert model.embedding_modules == {}
+    mm_mapping = model.get_mm_mapping()
+    assert mm_mapping.language_model == ["talker.language_model"]
+    assert mm_mapping.connector == []
+    assert mm_mapping.tower_model == []
 
 
 @pytest.mark.parametrize(
@@ -175,6 +195,21 @@ def test_adapter_key_mapping(checkpoint_name: str, module_name: str) -> None:
     mapper = THINKER_LORA_WEIGHTS_MAPPER.get_rename_mapper()
     parsed, is_lora_a = parse_fine_tuned_lora_name(f"base_model.model.{checkpoint_name}.lora_A.weight", mapper)
     assert (parsed, is_lora_a) == (module_name, True)
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "module_name"),
+    [
+        ("talker.model.layers.7.self_attn.q_proj", "talker.language_model.model.layers.7.self_attn.q_proj"),
+        ("talker.model.layers.7.mlp.down_proj", "talker.language_model.model.layers.7.mlp.down_proj"),
+        # Not served: the projection and codec head keep names no wrapped module has.
+        ("talker.thinker_to_talker_proj", "talker.thinker_to_talker_proj"),
+    ],
+)
+def test_talker_adapter_key_mapping(checkpoint_name: str, module_name: str) -> None:
+    mapper = TALKER_LORA_WEIGHTS_MAPPER.get_rename_mapper()
+    parsed, _ = parse_fine_tuned_lora_name(f"base_model.model.{checkpoint_name}.lora_A.weight", mapper)
+    assert parsed == module_name
 
 
 # ---------------------------------------------------------------------------
@@ -451,3 +486,128 @@ def test_peft_keys_reach_every_target_projection(lora_runner, tmp_path: Path) ->
 
     assert set(lora_model.loras) == {f"{_LAYER}.{projection}" for projection in projections}
     assert all(lora.rank == _RANK for lora in lora_model.loras.values())
+
+
+# ---------------------------------------------------------------------------
+# Talker stage on the vLLM LoRA runner path
+# ---------------------------------------------------------------------------
+
+_TALKER_LAYER = "talker.language_model.model.layers.0"
+
+
+def _tiny_talker() -> nn.Module:
+    """Module tree of the talker stage: thinker_to_talker_proj plus the Qwen2 LM under language_model."""
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+
+    layer = nn.Module()
+    layer.self_attn = nn.Module()
+    layer.self_attn.qkv_proj = QKVParallelLinear(_HIDDEN, _HEAD_DIM, _HEADS, _KV_HEADS, bias=True)
+    layer.self_attn.o_proj = RowParallelLinear(_HEADS * _HEAD_DIM, _HIDDEN, bias=False)
+    layer.mlp = nn.Module()
+    layer.mlp.gate_up_proj = MergedColumnParallelLinear(_HIDDEN, [_INTERMEDIATE] * 2, bias=False)
+    layer.mlp.down_proj = RowParallelLinear(_INTERMEDIATE, _HIDDEN, bias=False)
+
+    talker = _StubChild()
+    talker.thinker_to_talker_proj = nn.Linear(_HIDDEN, _HIDDEN)
+    talker.language_model = nn.Module()
+    talker.language_model.model = nn.Module()
+    talker.language_model.model.embed_tokens = VocabParallelEmbedding(64, _HIDDEN)
+    talker.language_model.model.layers = nn.ModuleList([layer])
+    talker.language_model.lm_head = ParallelLMHead(64, _HIDDEN)
+
+    generator = torch.Generator().manual_seed(6)
+    for module in talker.modules():
+        for param in module.parameters(recurse=False):
+            param.data.copy_(torch.randn(param.shape, generator=generator))
+        if getattr(module, "quant_method", None) is not None:
+            module.quant_method.process_weights_after_loading(module)
+    return talker
+
+
+class _HFFullCheckpoint(nn.Module):
+    """HF-shaped full tree: thinker.model and talker.model, each with one decoder layer."""
+
+    def __init__(self, name_or_path: str) -> None:
+        super().__init__()
+        for root in ("thinker", "talker"):
+            holder = nn.Module()
+            holder.layers = nn.ModuleList([_HFLayer()])
+            setattr(self, root, nn.Module())
+            getattr(self, root).model = holder
+        self.name_or_path = name_or_path
+        self.config = {"model_type": "qwen2_5_omni"}
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return inputs
+
+
+def _save_full_adapter(tmp_path: Path) -> Path:
+    base_dir = tmp_path / "full-base"
+    base_dir.mkdir()
+    peft_model = get_peft_model(
+        _HFFullCheckpoint(str(base_dir)), PeftLoraConfig(r=_RANK, lora_alpha=_RANK, target_modules=_TARGETS)
+    )
+    generator = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        for param_name, param in peft_model.named_parameters():
+            if "lora_" in param_name:
+                param.copy_(torch.randn(param.shape, generator=generator))
+    adapter_dir = tmp_path / "full"
+    peft_model.save_pretrained(adapter_dir)
+    return adapter_dir
+
+
+@pytest.fixture
+def talker_runner(_dist, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
+    lora_config = LoRAConfig(max_lora_rank=_RANK, max_loras=2, max_cpu_loras=4, lora_dtype=torch.float32)
+    model = _build(monkeypatch, "talker", child=_tiny_talker(), lora_config=lora_config)
+    runner = object.__new__(LoRAModelRunnerMixin)
+    assert runner.load_lora_model(model, _runner_vllm_config(lora_config), torch.device("cpu")) is model
+    return runner, model
+
+
+def test_lora_manager_wraps_only_the_talker_decoder_layers(talker_runner) -> None:
+    runner, model = talker_runner
+    manager = runner.lora_manager._adapter_manager
+
+    assert model.lora_manager is manager
+    assert set(manager.modules) == {
+        f"{_TALKER_LAYER}.self_attn.qkv_proj",
+        f"{_TALKER_LAYER}.self_attn.o_proj",
+        f"{_TALKER_LAYER}.mlp.gate_up_proj",
+        f"{_TALKER_LAYER}.mlp.down_proj",
+    }
+    assert type(model.talker.thinker_to_talker_proj) is nn.Linear
+    assert type(model.talker.language_model.model.embed_tokens).__name__ == "VocabParallelEmbedding"
+
+
+def test_full_checkpoint_adapter_loads_each_stage_its_own_keys(lora_runner, talker_runner, tmp_path: Path) -> None:
+    adapter_dir = _save_full_adapter(tmp_path)
+    projections = [f"self_attn.{proj}" for proj in ("q_proj", "k_proj", "v_proj", "o_proj")] + [
+        f"mlp.{proj}" for proj in ("gate_proj", "up_proj", "down_proj")
+    ]
+
+    for (runner, _), layer in ((lora_runner, _LAYER), (talker_runner, _TALKER_LAYER)):
+        lora_model = runner.lora_manager._load_adapter(LoRARequest("full", 3, str(adapter_dir)))
+        assert set(lora_model.loras) == {f"{layer}.{projection}" for projection in projections}
+
+
+def test_talker_adapter_changes_only_its_rows(talker_runner, tmp_path: Path) -> None:
+    runner, model = talker_runner
+    adapter_dir = _save_full_adapter(tmp_path)
+    request = LoRARequest("full", 1, str(adapter_dir))
+    down_proj = model.talker.language_model.model.layers[0].mlp.down_proj
+    inputs = torch.randn(3, _INTERMEDIATE, generator=torch.Generator().manual_seed(8))
+    base = down_proj.base_layer(inputs)[0]
+
+    runner._set_active_loras((1, 0, 1), (1, 0, 1), {request})
+    output = down_proj(inputs)[0]
+
+    tensors = load_file(adapter_dir / "adapter_model.safetensors")
+    root = "base_model.model.talker.model.layers.0.mlp.down_proj"
+    expected = inputs @ tensors[f"{root}.lora_A.weight"].T @ tensors[f"{root}.lora_B.weight"].T
+    torch.testing.assert_close(output[[0, 2]] - base[[0, 2]], expected[[0, 2]], rtol=1e-4, atol=1e-4)
+    assert torch.equal(output[1], base[1])
+    assert expected.abs().max() > 1.0
