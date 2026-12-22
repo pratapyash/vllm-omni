@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -31,6 +31,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsRealtime,
     supports_encoder_cudagraph,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3_asr_realtime import Qwen3ASRRealtimeBuffer
 from vllm.model_executor.models.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeConditionalGenerationMixin,
@@ -196,8 +197,119 @@ class Qwen3OmniMoeForConditionalGeneration(
     )
     packed_modules_mapping = Qwen3OmniMoeThinkerForConditionalGeneration.packed_modules_mapping
 
+    # LoRA. vLLM checks LoRA support twice: on the class, when a stage's LoRA
+    # config is validated against the architecture, and on the built model,
+    # against the runtime SupportsLoRA protocol, before any layer is wrapped.
+    # These class attributes pass the first check; a stage that serves LoRA
+    # gets the remaining protocol members on its instance (_init_thinker_lora,
+    # _init_talker_lora), so a code2wav instance never passes the second. The class does not
+    # inherit SupportsLoRA because a nominal subclass passes the instance
+    # check on every stage.
+    supports_lora: ClassVar[Literal[True]] = True
+    embedding_modules: ClassVar[dict[str, str]] = {}
+
     def _maybe_apply_model_mapping(self) -> None:
         apply_outer_quant_config_mapping(self)
+
+    # -------------------- LoRA --------------------
+    def _init_thinker_lora(self) -> None:
+        """Give a thinker-stage instance the rest of vLLM's SupportsLoRA protocol.
+
+        Instance attributes, so that only a stage that serves LoRA passes
+        vLLM's runtime supports_lora() check (see the class attributes). The
+        LoRA manager reads hf_to_vllm_mapper (class level: thinker.model and
+        thinker.lm_head move under thinker.language_model) and model.config
+        (the full Qwen3-Omni config, whose architectures MoE LoRA needs).
+        """
+        self._init_stage_lora(skip_prefixes=["talker.", "code2wav."])
+        # The thinker LM's token embeddings and output head take LoRA too.
+        self.embedding_modules = {"embed_tokens": "input_embeddings", "lm_head": "output_embeddings"}
+
+    def _init_talker_lora(self) -> None:
+        """Give a talker-stage instance the rest of vLLM's SupportsLoRA protocol.
+
+        LoRA applies to the talker LM only (get_mm_mapping): vLLM sets one
+        adapter mapping per step for the main forward, and the talker's
+        projections, code predictor and first-frame decoder run outside it,
+        on rows of their own. The codec embedding and codec head are plain
+        modules that the talker also calls outside its main forward, so the
+        talker declares no embedding modules. A standard all-linear adapter
+        also names the code predictor's projections; their keys are skipped
+        rather than loaded into nothing.
+        """
+        self._init_stage_lora(skip_prefixes=["thinker.", "code2wav.", "code_predictor."])
+        self.embedding_modules = {}
+
+    def _init_stage_lora(self, skip_prefixes: list[str]) -> None:
+        # PEFT stores fused-expert LoRA matrices with an explicit expert dimension.
+        self.is_3d_moe_weight = True
+        self.is_non_gated_moe = False
+        # An adapter trained on the full checkpoint carries every stage's
+        # keys; each stage loads its own.
+        self.lora_skip_prefixes = skip_prefixes
+        # Set by vLLM's LoRA manager when it wraps this model.
+        self.lora_manager = None
+
+    @property
+    def lora_manager(self) -> Any:
+        return self.__dict__.get("_lora_manager")
+
+    @lora_manager.setter
+    def lora_manager(self, manager: Any) -> None:
+        # vLLM's LoRA manager sets this after it has wrapped the layers.
+        self.__dict__["_lora_manager"] = manager
+        if manager is not None:
+            self._rewire_shared_expert_gates()
+            self._rewire_moe_runner_gates()
+
+    def _rewire_shared_expert_gates(self) -> None:
+        """Point each shared expert's expert_gate alias at the LoRA-wrapped shared_expert_gate.
+
+        vLLM's Qwen3MoeMLP calls its gate through expert_gate, a second name
+        for the block's shared_expert_gate. The LoRA manager wraps the
+        module under its canonical name only, so without this an adapter on
+        shared_expert_gate loads and never applies.
+        """
+        for module in self.modules():
+            gate = getattr(module, "shared_expert_gate", None)
+            shared_expert = getattr(module, "shared_expert", None)
+            if gate is None or shared_expert is None or getattr(shared_expert, "expert_gate", None) is None:
+                continue
+            if shared_expert.expert_gate is not gate:
+                shared_expert.expert_gate = gate
+
+    def _rewire_moe_runner_gates(self) -> None:
+        """Point each MoE runner at the LoRA-wrapped router.
+
+        vLLM's MoE runner (mlp.experts) keeps its own reference to the router
+        and computes router logits inside the experts op. The LoRA manager
+        wraps mlp.experts before it reaches the runner's alias of the gate,
+        so it sets that alias on the expert wrapper and the runner keeps the
+        unwrapped gate: without this a router adapter loads and never applies.
+        """
+        for module in self.modules():
+            gate, experts = getattr(module, "gate", None), getattr(module, "experts", None)
+            base_gate = getattr(gate, "base_layer", None)
+            if base_gate is None or experts is None:
+                continue
+            moe_runner = getattr(experts, "base_layer", experts)
+            if getattr(moe_runner, "gate", None) is base_gate:
+                moe_runner.gate = gate
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        """Module prefixes of this stage, for LoRA.
+
+        Adapters apply to the stage's language model only. On the thinker,
+        this model does not declare tower/connector LoRA support, so vLLM
+        leaves the audio and vision towers and the vision merger unwrapped.
+        """
+        if self.model_stage == "talker":
+            return MultiModelKeys.from_string_field(language_model="talker.language_model")
+        return MultiModelKeys.from_string_field(
+            language_model="thinker.language_model",
+            connector="thinker.visual.merger.",
+            tower_model=["thinker.visual.", "thinker.audio_tower."],
+        )
 
     realtime_max_tokens = 64
 
@@ -261,6 +373,11 @@ class Qwen3OmniMoeForConditionalGeneration(
         # ("glm_tts"). An explicitly wrong value still reaches the ValueError
         # below rather than being silently accepted.
         self.model_stage = getattr(vllm_config.model_config, "model_stage", None) or "thinker"
+        if getattr(vllm_config, "lora_config", None) is not None and self.model_stage == "code2wav":
+            raise ValueError(
+                "Qwen3-Omni serves LoRA on the thinker and talker stages, but the code2wav stage has a LoRA "
+                "config. Set the LoRA arguments on the thinker or talker stage's deploy entry only."
+            )
         # Staged startup always injects model_stage; its absence means a plain
         # vLLM run with no talker stage downstream, so no one consumes captured
         # thinker layers and the forward must return what stock vLLM expects.
@@ -310,6 +427,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.model = self.thinker
             self.talker = None
             self.code2wav = None
+            self._init_thinker_lora()
             if supports_encoder_cudagraph(self.thinker):
                 # Expose the protocol on this stage instance only. Defining
                 # these methods on the shared class also advertises an encoder
@@ -354,6 +472,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             )
             self.model = self.talker
             self.code2wav = None
+            self._init_talker_lora()
             # Residual codebooks (MTP) output key, shared by the V1 runner
             # (talker_mtp_*) and the MRv2 model state (mtp_*).
             self.talker_mtp_output_key = ("codes", "audio")
@@ -621,6 +740,22 @@ class Qwen3OmniMoeForConditionalGeneration(
             input_ids=input_ids, multimodal_embeddings=multimodal_embeddings, is_multimodal=is_multimodal
         )
 
+    def embed_input_ids_without_lora(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Thinker token embeddings with any embed_tokens adapter left out.
+
+        For embeddings computed outside the main forward (the sampled-token
+        handoff, the tts BOS/EOS/PAD embeddings, the speculative payload):
+        their rows are not the forward batch's token rows, so the per-token
+        adapter mapping that is still active would add another request's
+        delta. Without LoRA this is the usual thinker embedding.
+        """
+        language_model = getattr(self.thinker, "language_model", None)
+        embed_tokens = getattr(getattr(language_model, "model", None), "embed_tokens", None)
+        base_layer = getattr(embed_tokens, "base_layer", None)
+        if base_layer is None:
+            return self.thinker.embed_input_ids(input_ids=input_ids)
+        return base_layer(input_ids)
+
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         # Qwen3's capture forward uses explicit layer IDs instead of the
         # decoder's EagleModelMixin state. Upstream already converted IDs.
@@ -672,7 +807,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             prompt_lens=prompt_lens,
             vocab_size=vocab_size,
             consumed_input_span=consumed_input_span,
-            embed_input_ids=lambda input_ids: self.thinker.embed_input_ids(input_ids=input_ids),
+            embed_input_ids=self.embed_input_ids_without_lora,
         )
 
     def finalize_multimodal_outputs_from_cpu_snapshot(self, multimodal_outputs: dict | None) -> dict | None:
@@ -916,7 +1051,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             # These will later be projected into talker text space by the talker stage.
             multimodal_outputs: OmniPayload = captured_layer_dict if captured_layer_dict is not None else {}
             try:
-                thinker_tts_embeds = self.thinker.embed_input_ids(self.tts_tokens)  # [1,3,thinker_hidden]
+                thinker_tts_embeds = self.embed_input_ids_without_lora(self.tts_tokens)  # [1,3,thinker_hidden]
                 if (
                     isinstance(thinker_tts_embeds, torch.Tensor)
                     and thinker_tts_embeds.ndim == 3
