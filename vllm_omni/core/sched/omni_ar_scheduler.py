@@ -1167,6 +1167,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # refuses the rest.
         self._drop_talker_drafts_if_prefill_pending()
 
+        # Before upstream admission: requests parked above still hold LoRAs.
+        lora_held = self._hold_waiting_beyond_lora_slots()
         step = self._begin_seeded_isolation()
         original_max_num_active_reqs = self.max_num_active_reqs
         self.max_num_active_reqs = step.limit
@@ -1180,6 +1182,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         finally:
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
+            self._restore_lora_held_waiting(lora_held)
 
         # Backstop: a step built without ``_update_after_schedule`` (nothing
         # booked, so nothing to reconcile) still leaves here uniform. On the
