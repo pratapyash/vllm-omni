@@ -47,8 +47,9 @@ _TALKER_STAGE = replace(
 _CODE2WAV_STAGE = replace(QWEN3_OMNI_PIPELINE.get_stage(2), model_arch=_QWEN3_OMNI_ARCH)
 
 
-def _text_thinker_stage(model_arch: str, processor: str) -> StagePipelineConfig:
-    """Stage 0 for a plain vLLM model class with text output."""
+def _text_thinker_stage(model_arch: str, processor: str, *, multimodal: bool = True) -> StagePipelineConfig:
+    """Stage 0 for a plain vLLM model class with text output. multimodal is
+    False for a Thinker that reads text only (no audio in its prompt)."""
     return StagePipelineConfig(
         stage_id=0,
         model_stage="text_thinker",
@@ -57,7 +58,7 @@ def _text_thinker_stage(model_arch: str, processor: str) -> StagePipelineConfig:
         final_output=True,
         final_output_type="text",
         owns_tokenizer=True,
-        requires_multimodal_data=True,
+        requires_multimodal_data=multimodal,
         engine_output_type="text",
         model_arch=model_arch,
         supports_native_mrv2_data_plane=True,
@@ -98,4 +99,13 @@ TEXT_THINKER_TALKER_GEMMA4_PIPELINE = _pipeline(
     "gemma4",
     "Gemma4ForConditionalGeneration",
     _text_thinker_stage("Gemma4ForConditionalGeneration", "gemma4_thinker2talker_async_chunk"),
+)
+
+# Qwen3.5 (e.g. Qwen/Qwen3.5-9B) as a text-only Thinker: the turn arrives as a
+# transcript, so stage 0 takes no audio. The checkpoint's class is the
+# multimodal wrapper; the deploy yaml sets every limit_mm_per_prompt to 0.
+TEXT_THINKER_TALKER_QWEN3_5_PIPELINE = _pipeline(
+    "qwen3_5",
+    "Qwen3_5ForConditionalGeneration",
+    _text_thinker_stage("Qwen3_5ForConditionalGeneration", "qwen3_5_thinker2talker_async_chunk", multimodal=False),
 )

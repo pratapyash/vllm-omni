@@ -144,6 +144,7 @@ from vllm_omni.model_executor.models.taomate_h3.pipeline import TAOMATE_H3_PIPEL
 from vllm_omni.model_executor.models.text_thinker_talker.pipeline import (
     TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
     TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
+    TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
     TEXT_THINKER_TALKER_VOXTRAL_PIPELINE,
 )
 from vllm_omni.model_executor.models.vibevoice.pipeline import VIBEVOICE_PIPELINE
@@ -261,6 +262,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "taomate_h3": TAOMATE_H3_PIPELINE,
     "text_thinker_talker_gemma4": TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
     "text_thinker_talker_qwen2_5_omni": TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
+    "text_thinker_talker_qwen3_5": TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
     "text_thinker_talker_voxtral": TEXT_THINKER_TALKER_VOXTRAL_PIPELINE,
     "vibevoice": VIBEVOICE_PIPELINE,
     "voxcpm2": VOXCPM2_PIPELINE,
