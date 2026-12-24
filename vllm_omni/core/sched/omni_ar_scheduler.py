@@ -1169,19 +1169,22 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         # Before upstream admission: requests parked above still hold LoRAs.
         lora_held = self._hold_waiting_beyond_lora_slots()
-        step = self._begin_seeded_isolation()
-        original_max_num_active_reqs = self.max_num_active_reqs
-        self.max_num_active_reqs = step.limit
-        scheduled_any = False
         try:
-            scheduler_output = super().schedule(throttle_prefills)
-            scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
-            if scheduled_tokens is None and isinstance(scheduler_output, dict):
-                scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
-            scheduled_any = bool(scheduled_tokens)
+            step = self._begin_seeded_isolation()
+            original_max_num_active_reqs = self.max_num_active_reqs
+            self.max_num_active_reqs = step.limit
+            scheduled_any = False
+            try:
+                scheduler_output = super().schedule(throttle_prefills)
+                scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
+                if scheduled_tokens is None and isinstance(scheduler_output, dict):
+                    scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
+                scheduled_any = bool(scheduled_tokens)
+            finally:
+                self.max_num_active_reqs = original_max_num_active_reqs
+                self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
         finally:
-            self.max_num_active_reqs = original_max_num_active_reqs
-            self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
+            # Outermost, so held requests go back even if the isolation calls raise.
             self._restore_lora_held_waiting(lora_held)
 
         # Backstop: a step built without ``_update_after_schedule`` (nothing

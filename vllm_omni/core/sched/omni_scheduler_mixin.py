@@ -733,7 +733,10 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         admitted: set[int] = set()
         held: list[Request] = []
         queue = _OmniWaitingQueue(self)
-        for request in list(queue):
+        # Every waiting request, blocked ones included (grammar, remote-KV and
+        # streaming-update waits): upstream may unblock and admit one in this
+        # same step, checking its LoRA against self.running only.
+        for request in [*self.kv_holding_waiting, *self.waiting]:
             request_lora = lora_id(request)
             if request_lora <= 0 or request_lora in active or request_lora in admitted:
                 continue

@@ -84,6 +84,23 @@ def test_only_the_free_slots_go_to_new_loras() -> None:
     assert _waiting_ids(sched) == ["wait-b", "wait-b2"]
 
 
+def test_blocked_waiting_requests_are_held_too() -> None:
+    """Upstream can unblock a waiting request (remote KV, grammar, streaming
+    update) and admit it in the same step, so its LoRA needs a slot as well."""
+    sched = _scheduler(max_loras=1, running=[], parked=[_request("parked-c", 3)])
+    blocked = _request("wait-blocked", 2)
+    sched._is_blocked_waiting_status = lambda status: True
+    sched.waiting.add_request(blocked)
+
+    assert sched._hold_waiting_beyond_lora_slots() == [blocked]
+    assert _waiting_ids(sched) == []
+
+    sched._restore_lora_held_waiting([blocked])
+
+    assert _waiting_ids(sched) == ["wait-blocked"]
+    assert blocked in sched.deferred_waiting
+
+
 def test_input_coordinator_parked_requests_count_too() -> None:
     sched = _scheduler(max_loras=1, running=[], parked=[])
     sched.input_coordinator = SimpleNamespace(_waiting_for_chunk_running=deque([_request("parked-c", 3)]))
@@ -133,4 +150,26 @@ def test_schedule_hides_held_requests_from_vllm_and_restores_them(monkeypatch: p
     sched.schedule()
 
     assert seen == [[]]
+    assert _waiting_ids(sched) == ["wait-b"]
+
+
+def test_held_requests_are_restored_when_the_step_setup_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched = _scheduler(max_loras=1, running=[], parked=[_request("parked-c", 3)])
+    sched.waiting.add_request(_request("wait-b", 2))
+    for name in (
+        "_drop_aborted_queued_requests",
+        "_resync_streaming_input_counter",
+        "_drop_talker_drafts_if_prefill_pending",
+    ):
+        setattr(sched, name, lambda *args, **kwargs: None)
+    sched._process_pending_omni_inputs = lambda model_mode: None
+
+    def begin():
+        raise RuntimeError("isolation failed")
+
+    sched._begin_seeded_isolation = begin
+
+    with pytest.raises(RuntimeError, match="isolation failed"):
+        sched.schedule()
+
     assert _waiting_ids(sched) == ["wait-b"]
