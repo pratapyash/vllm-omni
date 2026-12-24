@@ -134,15 +134,23 @@ mapping per step for the main forward. Code2wav stages reject a LoRA config.
 Adapter keys are the checkpoint names under PEFT's `base_model.model.` prefix
 (`thinker.model.layers.N.*`, `talker.model.layers.N.*`). An adapter trained on
 the full checkpoint may carry several stages' keys: each stage skips the
-others' (`lora_skip_prefixes`), so the same adapter can be sent to both
-stages. An adapter that names a not-served module of a stage's language model, or a
-talker projection or codec head, fails at load. Keys for the thinker's audio
-and vision towers load and are not applied; keys for the Qwen3-Omni code
-predictor (which standard all-linear targets also match) are skipped at load.
-The thinker's `embed_tokens` adapter applies to the main forward only: the
-embeddings handed to the talker (sampled tokens, the tts BOS/EOS/PAD
-embeddings) and the speculative payload are base embeddings, because their
-rows are not the forward batch's token rows.
+others' (`lora_skip_prefixes`). Keys for the thinker's audio and vision
+towers load and are not applied; `code_predictor.*` keys (which standard
+all-linear targets also match) are skipped at load. An adapter that names a
+not-served module of a stage's language model fails at load, and so does one
+that names `talker.codec_head` or `talker.{text,hidden}_projection`: skipping
+them would drop trained deltas without a word. A full-checkpoint adapter can
+therefore go to both stages only when its `target_modules` leave those out
+(a PEFT `all-linear` adapter does not).
+
+A thinker `embed_tokens` adapter is not supported on requests that continue
+to the talker: the talker receives the delta on prompt-token embeddings only
+(MRv2) or on prompt and generated tokens but not tts BOS/EOS/PAD (V1), so
+neither matches the merged checkpoint. Use `embed_tokens` adapters on
+text-only requests. (On the main forward it applies as usual; the sampled-token
+embeddings, the tts BOS/EOS/PAD embeddings and the speculative payload handed
+on are base embeddings, because their rows are not the forward batch's token
+rows.)
 
 ### Text-thinker-talker pipelines
 
@@ -233,6 +241,10 @@ supported pipelines and checkpoint name mapping
 - A LoRA on the Qwen3-Omni talker's `codec_head` or `codec_embedding` (plain
   modules the talker also calls outside its main forward).
 - Changing a downstream stage's adapter during a request.
+- Per-stage adapters after a yield stage: a request that re-enters the
+  pipeline at a stage which then yields (`NextStageInputMessage`) starts a new
+  request state without `stage_lora_requests`, so stages after the receiving
+  stage serve base. No pipeline today has two LoRA stages after a yield stage.
 - Enabling vLLM LoRA on several LLM stages of a multi-stage pipeline with a
   single global option.
 - Sharing an adapter cache between an LLM stage and a diffusion stage.

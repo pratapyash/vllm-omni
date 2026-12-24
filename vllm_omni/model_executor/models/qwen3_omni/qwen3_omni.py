@@ -233,9 +233,12 @@ class Qwen3OmniMoeForConditionalGeneration(
         projections, code predictor and first-frame decoder run outside it,
         on rows of their own. The codec embedding and codec head are plain
         modules that the talker also calls outside its main forward, so the
-        talker declares no embedding modules. A standard all-linear adapter
-        also names the code predictor's projections; their keys are skipped
-        rather than loaded into nothing.
+        talker declares no embedding modules. code_predictor.* keys (which
+        standard all-linear targets also match) are skipped rather than loaded
+        into nothing. An adapter that names talker.codec_head or
+        talker.{text,hidden}_projection fails at load, since skipping them would
+        drop trained deltas silently: a full-checkpoint adapter can go to both
+        stages only when its target_modules leave those out.
         """
         self._init_stage_lora(skip_prefixes=["thinker.", "code2wav.", "code_predictor."])
         self.embedding_modules = {}
