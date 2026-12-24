@@ -37,10 +37,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 HIDDEN = 4
 REPLY = "Get the trust now, the system is running."
+# <|im_end|> and <|endoftext|> in Qwen3.5's tokenizer: the bundled deploy yaml's stop ids.
+QWEN3_5_STOP_TOKEN_IDS = [248046, 248044]
 PROCESSORS = (
     ttt.qwen2_5_omni_thinker2talker_async_chunk,
     ttt.voxtral_thinker2talker_async_chunk,
     ttt.gemma4_thinker2talker_async_chunk,
+    ttt.qwen3_5_thinker2talker_async_chunk,
 )
 
 
@@ -166,6 +169,7 @@ def _rows(tensor):
 def test_processor_opts_into_full_token_history(processor):
     assert getattr(processor, "_requires_full_token_history", False) is True
     assert getattr(processor, "requires_token_updates", False) is True
+    assert getattr(processor, "supports_speak_text", False) is True
     assert not hasattr(ttt, f"{processor.__name__}_batch")
 
 
@@ -611,6 +615,100 @@ def test_unloadable_stage0_tokenizer_sends_an_empty_reply(talker, caplog):
     assert ttt.text_thinker2talker_async_chunk("nope", manager, _request([1, 2, 3]), is_finished=True) is None
 
 
+# ----- Qwen3.5: a text-only stage 0 ---------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def qwen3_5(tmp_path_factory):
+    """A Qwen3.5-shaped stage-0 checkpoint: the Qwen BPE with ChatML specials,
+    then <think> and </think> as added tokens that are not special."""
+    tokenizer = _qwen_like_tokenizer()
+    tokenizer.add_tokens([AddedToken(content, normalized=False, special=False) for content in ("<think>", "</think>")])
+    directory = tmp_path_factory.mktemp("qwen3_5")
+    tokenizer.save_pretrained(directory)
+    ids = {
+        token: tokenizer.convert_tokens_to_ids(token)
+        for token in ("<|endoftext|>", "<|im_end|>", "<think>", "</think>")
+    }
+    return SimpleNamespace(path=str(directory), tokenizer=tokenizer, ids=ids)
+
+
+def _qwen3_5_payloads(talker, qwen3_5, output_ids, *, request=_request):
+    """Growing stage-0 outputs through the Qwen3.5 processor; stage 0 sends no
+    multimodal output."""
+    manager = _Manager(talker.path, qwen3_5.path)
+    payloads = []
+    for end in range(1, len(output_ids) + 1):
+        payload = ttt.qwen3_5_thinker2talker_async_chunk(
+            manager, None, request(output_ids[:end]), is_finished=end == len(output_ids)
+        )
+        payloads.append(payload)
+    return payloads
+
+
+def test_qwen3_5_decoder_cuts_the_think_span(qwen3_5):
+    decode, is_text_id = ttt.load_text_decoder("qwen3_5", qwen3_5.path, None)
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    open_id, close_id = qwen3_5.ids["<think>"], qwen3_5.ids["</think>"]
+    # The markers sit above <|endoftext|> and still reach decode, which cuts the span.
+    assert open_id > qwen3_5.ids["<|endoftext|>"] and is_text_id(open_id) and is_text_id(close_id)
+    assert not is_text_id(qwen3_5.ids["<|im_end|>"]) and not is_text_id(qwen3_5.ids["<|endoftext|>"])
+    thought = [open_id, *encode("the system is running"), close_id]
+    assert decode([*thought, *encode(REPLY)]) == REPLY
+    assert decode(encode(REPLY)) == REPLY
+    # An open span hides everything after it; a stray close marker is not spoken.
+    assert decode([open_id, *encode("the system")]) == ""
+    assert decode([close_id, *encode(REPLY)]) == REPLY
+
+
+@pytest.mark.parametrize("stop", ["<|im_end|>", "<|endoftext|>"])
+def test_qwen3_5_reply_reaches_the_talker_without_think_span_or_stop_id(talker, qwen3_5, stop):
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    thought = [qwen3_5.ids["<think>"], *encode("Get the trust"), qwen3_5.ids["</think>"]]
+    payloads = _qwen3_5_payloads(talker, qwen3_5, [*thought, *encode(REPLY), qwen3_5.ids[stop]])
+    # Nothing is sent while the span is open: chunk 0 waits for the answer.
+    assert all(payload is None for payload in payloads[: len(thought)])
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert payloads[-1].meta.finished.item() is True
+
+
+def test_qwen3_5_reply_without_a_think_span(talker, qwen3_5):
+    """Thinking off: the prompt closes the span, so the reply is the answer alone."""
+    ids = [*qwen3_5.tokenizer.encode(REPLY, add_special_tokens=False), qwen3_5.ids["<|im_end|>"]]
+    payloads = _qwen3_5_payloads(talker, qwen3_5, ids)
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+
+
+def test_qwen3_5_given_text_is_spoken_without_reading_stage0(talker, qwen3_5, monkeypatch):
+    """speak_text on a text-only stage 0: no multimodal output, no decoder."""
+
+    def no_decoder(*args):
+        raise AssertionError("stage 0's output must not be read")
+
+    monkeypatch.setattr(ttt, "load_text_decoder", no_decoder)
+    payloads = _qwen3_5_payloads(
+        talker, qwen3_5, [qwen3_5.ids["<|im_end|>"]], request=lambda ids: _speak_request(REPLY, ids)
+    )
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert payloads[-1].speaker == "ethan"
+
+
+def test_qwen3_5_native_plane_streams_a_text_only_stage0(talker, qwen3_5):
+    """The MRv2 plane calls the handoff on steps that carry no payload, which
+    is every step of a stage 0 that takes and emits text only."""
+    ids = [*qwen3_5.tokenizer.encode(REPLY, add_special_tokens=False), qwen3_5.ids["<|im_end|>"]]
+    plane = _native_plane(talker, ttt.qwen3_5_thinker2talker_async_chunk)
+    plane.model_config = SimpleNamespace(model=qwen3_5.path, tokenizer=qwen3_5.path, tokenizer_revision=None)
+    payloads = _native_steps(plane, ids, eos_id=ids[-1])
+    assert len(payloads) > 3
+    sent = [*payloads[0].ids.all[3:]]
+    for payload in payloads:
+        if payload.embed is not None and payload.embed.decode is not None:
+            sent.extend(_rows(payload.embed.decode))
+    assert sent == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert payloads[-1].meta.finished.item() is True
+
+
 # ----- the MRv2 native data plane ---------------------------------------------
 
 
@@ -1007,3 +1105,18 @@ def test_real_gemma4_decoder_cuts_thought_channel():
     text_ids = [i for i in (*thought, *answer) if is_text_id(i)]
     assert decode(text_ids) == "Hello there ."
     assert decode([i for i in thought[:3] if is_text_id(i)]) == ""
+
+
+def test_real_qwen3_5_decoder_and_stop_ids():
+    """The bundled deploy yaml's stage-0 stop ids are the tokenizer's <|im_end|>
+    and <|endoftext|>, and neither is text."""
+    directory = _cached_dir("Qwen/Qwen3.5-9B", "tokenizer.json")
+    decode, is_text_id = ttt.load_text_decoder("qwen3_5", directory, None)
+    tokenizer = Tokenizer.from_file(str(Path(directory) / "tokenizer.json"))
+    stop_ids = [tokenizer.token_to_id("<|im_end|>"), tokenizer.token_to_id("<|endoftext|>")]
+    assert stop_ids == QWEN3_5_STOP_TOKEN_IDS
+    assert not any(is_text_id(i) for i in stop_ids)
+    thought = tokenizer.encode("<think>hidden</think>", add_special_tokens=False).ids
+    answer = tokenizer.encode("Hello there.", add_special_tokens=False).ids
+    assert decode([i for i in (*thought, *answer, stop_ids[0]) if is_text_id(i)]) == "Hello there."
+    assert decode([i for i in thought[:2] if is_text_id(i)]) == ""

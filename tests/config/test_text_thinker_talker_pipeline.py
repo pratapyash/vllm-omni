@@ -29,6 +29,7 @@ FAMILIES = {
     "qwen2_5_omni": "Qwen2_5OmniForConditionalGeneration",
     "voxtral": "VoxtralForConditionalGeneration",
     "gemma4": "Gemma4ForConditionalGeneration",
+    "qwen3_5": "Qwen3_5ForConditionalGeneration",
 }
 TALKER = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
 
@@ -144,6 +145,24 @@ def test_qwen2_5_omni_deploy_sizing(monkeypatch):
     assert args["enable_prefix_caching"] is True
     assert args["kv_cache_memory_bytes"] == 4 * 1024**3
     assert args["limit_mm_per_prompt"] == {"audio": 1, "image": 0, "video": 0}
+
+
+def test_qwen3_5_stage0_is_text_only(monkeypatch):
+    """Qwen3.5 reads the turn as text: the only family whose stage 0 takes no
+    multimodal data, with every modality limit 0 and its two stop ids."""
+    for family in FAMILIES:
+        thinker = OMNI_PIPELINES[_key(family)].get_stage(0)
+        assert thinker.requires_multimodal_data is (family != "qwen3_5")
+    thinker = OMNI_PIPELINES[_key("qwen3_5")].get_stage(0)
+    assert thinker.model_stage == "text_thinker"
+    assert thinker.engine_output_type == "text"
+    _, deploy = _deploy(monkeypatch, "qwen3_5")
+    args = merge_pipeline_deploy(OMNI_PIPELINES[_key("qwen3_5")], deploy)[0].yaml_engine_args
+    assert args["limit_mm_per_prompt"] == {"audio": 0, "image": 0, "video": 0}
+    sampling = deploy.stages[0].default_sampling_params
+    # <|im_end|> and <|endoftext|>; no seed, so a retried turn is sampled anew.
+    assert sampling["stop_token_ids"] == [248046, 248044]
+    assert "seed" not in sampling
 
 
 @pytest.mark.parametrize("family", FAMILIES)
