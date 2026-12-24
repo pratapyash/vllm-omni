@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import regex as re
-from vllm.config import VllmConfig
+from vllm.config import ReasoningConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.cache import LruKeyReplicatedSenderCache, ShmObjectStoreSenderCache
 from vllm.pooling_params import PoolingParams
@@ -1222,6 +1222,18 @@ def _project_omni_stage_engine_args(
         value = getattr(stage_config, name, None)
         if value is not None:
             engine_args[name] = copy.deepcopy(value)
+
+    # A stage's reasoning parser and ReasoningConfig (thinking_token_budget).
+    # EngineArgs sets reasoning_config.reasoning_parser on the object, so a
+    # mapping from a deploy file becomes the vLLM config here.
+    reasoning_parser = getattr(stage_config, "reasoning_parser", None)
+    if reasoning_parser:
+        engine_args["reasoning_parser"] = reasoning_parser
+    reasoning_config = getattr(stage_config, "reasoning_config", None)
+    if isinstance(reasoning_config, Mapping):
+        engine_args["reasoning_config"] = ReasoningConfig(**reasoning_config)
+    elif reasoning_config is not None:
+        engine_args["reasoning_config"] = copy.deepcopy(reasoning_config)
 
     # The legacy builder always emits this key, including for pipelines such
     # as Audex that intentionally defer architecture discovery to HF config.

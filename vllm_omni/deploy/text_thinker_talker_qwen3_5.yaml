@@ -38,6 +38,13 @@ connectors:
 stages:
   - stage_id: 0
     devices: "0"
+    # Thinking is chosen per turn by the prompt: the chat template's
+    # enable_thinking (false: the prompt closes the think span; true or unset:
+    # it opens one and the reply starts with the reasoning). The Talker speaks
+    # only the answer after </think> either way. The parser lets a request cap
+    # its reasoning with SamplingParams.thinking_token_budget (vLLM forces
+    # </think> at the budget); it changes nothing for a request without one.
+    reasoning_parser: qwen3
     # Text in, text out: no item of any modality, so the vision tower is
     # never profiled or fed.
     limit_mm_per_prompt:

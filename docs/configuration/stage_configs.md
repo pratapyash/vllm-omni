@@ -609,6 +609,42 @@ The equivalent CLI and Python forms are
 
 The design is described in [LoRA](../design/feature/lora.md).
 
+### Thinking on LLM stages
+
+AR and generation stage entries accept `reasoning_parser` (a vLLM reasoning
+parser name, such as `qwen3`) and `reasoning_config` (vLLM's
+`ReasoningConfig` fields, for example `reasoning_end_str`, the text forced when
+a budget runs out). They give that stage's engine the reasoning config a
+request's `SamplingParams.thinking_token_budget` needs; a request without a
+budget is unchanged. The top-level `--reasoning-parser` stays the API server's
+response parser and is not passed to the stages.
+
+```yaml
+stages:
+  - stage_id: 0
+    reasoning_parser: qwen3
+    reasoning_config:
+      reasoning_end_str: "\n\nTime to answer.\n</think>\n\n"
+```
+
+Per turn, the caller chooses:
+
+- Thinking on or off: the prompt. For Qwen3.5, the chat template's
+  `enable_thinking` (on when unset); on the OpenAI server,
+  `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort: "none"`.
+  Qwen3.5's template has no other thinking options; `reasoning_effort` levels
+  other than `none` change nothing.
+- A cap on the reasoning: `thinking_token_budget` in the thinking stage's
+  `SamplingParams`. Keep it below that stage's `max_tokens`, or a reply cut
+  inside its reasoning has no answer.
+
+In the `text_thinker_talker_*` pipelines the Talker speaks only the answer: the
+stage-0 handoff cuts the think span, and it reads the prompt to tell a reply
+that starts inside one (thinking on, where the prompt opens `<think>`) from one
+that does not. Stage 0's text output still holds the reasoning; split it at
+`</think>` where only the answer is wanted. `text_thinker_talker_qwen3_5.yaml`
+sets `reasoning_parser: qwen3` on stage 0.
+
 ### Worked override example
 
 Starting from the bundled `vllm_omni/deploy/qwen3_omni_moe.yaml`:
