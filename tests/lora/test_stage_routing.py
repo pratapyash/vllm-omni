@@ -223,21 +223,49 @@ def test_invalid_stage_entries_are_rejected(stage_lora_requests: dict, entry: in
 # ---------------------------------------------------------------------------
 
 
-def test_non_local_adapter_is_resolved_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A hub repo id is resolved once per adapter, not on every request."""
+def test_hub_adapter_is_read_from_the_local_cache_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A hub repo id is looked up in the local HF cache once per adapter, never downloaded."""
     local = _adapter(tmp_path, "hub-voice", _TALKER_KEY)
     calls: list[str] = []
 
-    def resolve(path: str) -> str:
-        calls.append(path)
+    def cached(repo_id: str) -> str:
+        calls.append(repo_id)
         return local.lora_path
 
-    monkeypatch.setattr("vllm_omni.lora.stage_routing.get_adapter_absolute_path", resolve)
+    monkeypatch.setattr("vllm_omni.lora.stage_routing._cached_hub_snapshot", cached)
     request = LoRARequest("hub-voice", 77, "org/hub-voice")
 
     assert _route(request) == {1: request}
     assert _route(request) == {1: request}
     assert calls == ["org/hub-voice"]
+
+
+def test_hub_adapter_not_yet_cached_is_looked_up_again(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A cache miss routes to the entry stage and is not remembered: once a
+    stage has downloaded the adapter, the next request routes by its weights."""
+    local = _adapter(tmp_path, "hub-late", _TALKER_KEY)
+    snapshots: list[str | None] = [None, local.lora_path]
+    monkeypatch.setattr("vllm_omni.lora.stage_routing._cached_hub_snapshot", lambda repo_id: snapshots.pop(0))
+    request = LoRARequest("hub-late", 79, "org/hub-late")
+
+    assert _route(request) == {0: request}
+    assert _route(request) == {1: request}
+
+
+def test_hub_lookup_never_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    import huggingface_hub
+
+    seen: list[dict] = []
+
+    def snapshot_download(**kwargs):
+        seen.append(kwargs)
+        raise FileNotFoundError("not cached")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    from vllm_omni.lora.stage_routing import _cached_hub_snapshot
+
+    assert _cached_hub_snapshot("org/never-cached") is None
+    assert seen == [{"repo_id": "org/never-cached", "local_files_only": True}]
 
 
 def test_unreadable_adapter_warns_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

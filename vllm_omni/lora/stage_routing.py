@@ -29,9 +29,9 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any, NamedTuple
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.lora.utils import get_adapter_absolute_path
 
 logger = init_logger(__name__)
 
@@ -71,22 +71,39 @@ def _stage_names(weights_path: str, mtime_ns: int, size: int) -> frozenset[str]:
     return frozenset(name.removeprefix(_PEFT_PREFIX).split(".", 1)[0] for name in names)
 
 
-# A path that is not a local directory (a hub repo id) is resolved once per
-# adapter: resolving it calls the hub, and routing runs on the request path.
-_RESOLVED: dict[tuple[str, int, str], str | None] = {}
+def _cached_hub_snapshot(repo_id: str) -> str | None:
+    """The local snapshot of a hub repo, if it is already in the HF cache.
+
+    Never downloads: routing runs on the request path, on the frontend's event
+    loop. The stage that loads the adapter downloads it as vLLM does.
+    """
+    from huggingface_hub import snapshot_download
+
+    try:
+        return snapshot_download(repo_id=repo_id, local_files_only=True)
+    except Exception:  # noqa: BLE001 - not cached, or not a repo id
+        return None
+
+
+# Hub repo ids found in the local cache, so the cache is read once per adapter.
+# A miss is not kept: the adapter is looked up again once a stage has
+# downloaded it.
+_RESOLVED: dict[tuple[str, int, str], str] = {}
 
 
 def _adapter_dir(lora_request: LoRARequest) -> str | None:
-    path = lora_request.lora_path
+    path = os.path.expanduser(lora_request.lora_path)
     if os.path.isdir(path):
         return path
+    if os.path.isabs(path) or os.path.exists(path):
+        return None
     key = (lora_request.lora_name, lora_request.lora_int_id, path)
-    if key not in _RESOLVED:
-        try:
-            _RESOLVED[key] = get_adapter_absolute_path(path)
-        except Exception:  # noqa: BLE001 - the stage that loads the adapter reports the error
-            _RESOLVED[key] = None
-    return _RESOLVED[key]
+    resolved = _RESOLVED.get(key)
+    if resolved is None and not envs.VLLM_USE_MODELSCOPE:
+        resolved = _cached_hub_snapshot(path)
+        if resolved is not None:
+            _RESOLVED[key] = resolved
+    return resolved
 
 
 def adapter_stage_names(lora_request: LoRARequest) -> frozenset[str] | None:
