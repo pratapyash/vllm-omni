@@ -150,3 +150,38 @@ async def test_non_llm_stages_keep_receiving_lora_calls(tmp_path: Path) -> None:
     assert await omni.list_loras() == [4]
 
     assert engine.calls == [("add_lora", 1), ("list_loras", 1)]
+
+
+@pytest.mark.asyncio
+async def test_add_lora_that_fails_on_one_stage_is_removed_from_the_others(tmp_path: Path) -> None:
+    omni, engine = _omni()
+    answer = engine.collective_rpc_async
+
+    async def talker_rejects(method, timeout=None, args=(), kwargs=None, stage_ids=None):
+        if method == "add_lora" and stage_ids == [1]:
+            engine.calls.append((method, 1))
+            return [False]
+        return await answer(method, timeout=timeout, args=args, kwargs=kwargs, stage_ids=stage_ids)
+
+    engine.collective_rpc_async = talker_rejects
+
+    assert await omni.add_lora(_adapter(tmp_path, "full", 8, "thinker", "talker")) is False
+
+    assert engine.calls == [("add_lora", 0), ("add_lora", 1), ("remove_lora", 0)]
+    assert engine.loaded[0] == set()
+    assert await omni.list_loras() == []
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"supported": False, "error": "administrative mutation is disabled while weights are shared"}, False),
+        ({"error": "boom"}, False),
+        ([True, {"supported": False, "error": "replica 1 is not attached"}], False),
+        ([True], True),
+        (True, True),
+        (False, False),
+    ],
+)
+def test_an_rpc_error_reply_counts_as_failure(result, expected: bool) -> None:
+    assert AsyncOmni._coerce_stage_bool(result) is expected

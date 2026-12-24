@@ -926,10 +926,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Reduce a stage RPC result to a boolean.
 
         Some stage RPCs may return worker-level lists like ``[True]``;
-        diffusion wrappers usually return a plain bool.
+        diffusion wrappers usually return a plain bool. A failed generic RPC
+        comes back as ``{"supported": False, "error": ...}``, which is a failure,
+        not a non-empty (truthy) dict.
         """
         if isinstance(result, list):
-            return all(bool(item) for item in result)
+            return all(AsyncOmni._coerce_stage_bool(item) for item in result)
+        if isinstance(result, dict):
+            return not (result.get("error") or result.get("todo") or result.get("supported") is False) and bool(result)
         return bool(result)
 
     async def abort(self, request_id: str | Iterable[str], *, timeout: float | None = None) -> None:
@@ -1732,7 +1736,19 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     "and the entry stage does not have LoRA enabled; pass stage_id, or save it with its stage prefix"
                 )
         results = await self._stage_lora_rpc("add_lora", stage_ids, (lora_request,))
-        return bool(results) and all(self._coerce_stage_bool(r) for replies in results.values() for r in replies)
+        loaded = [i for i, replies in results.items() if all(self._coerce_stage_bool(r) for r in replies)]
+        if results and len(loaded) == len(results):
+            return True
+        if loaded:
+            # All or nothing: a stage that loaded it would otherwise keep serving
+            # the adapter while the caller is told the load failed.
+            logger.warning(
+                "LoRA adapter %r failed to load on some stages; removing it from stages %s",
+                lora_request.lora_name,
+                loaded,
+            )
+            await self._stage_lora_rpc("remove_lora", loaded, (lora_request.lora_int_id,))
+        return False
 
     async def remove_lora(self, adapter_id: int, stage_id: int | None = None) -> bool:
         """Remove a LoRA adapter from one stage, or from every stage that serves LoRA.
