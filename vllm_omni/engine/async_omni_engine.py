@@ -43,7 +43,7 @@ from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorBase
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniInteractionPrompt, OmniSamplingParams, disable_watermarking
-from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests
+from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests, stage_checkpoint_names
 from vllm_omni.tracing import capture_trace_headers
 from vllm_omni.utils.speakers import check_prompt_speakers, get_supported_speakers_from_hf_config
 from vllm_omni.worker.sampling_utils import validate_tts_local_seed
@@ -99,6 +99,7 @@ class AsyncOmniEngine(OmniEngineBase):
             StageLoRAInfo(
                 getattr(getattr(config, "model_config", None), "model_stage", None),
                 getattr(config, "lora_config", None) is not None,
+                stage_checkpoint_names(getattr(config, "model_config", None)),
             )
             for config in (getattr(self, "stage_vllm_configs", None) or ())
         ]

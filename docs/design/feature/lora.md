@@ -182,9 +182,13 @@ stages:
 - One request with both: `lora_request=thinker_adapter,
   stage_lora_requests={1: voice_adapter}` (or the voice adapter as
   `lora_request` and `{0: thinker_adapter}`).
-- A Qwen3-Omni `thinker.*` adapter has no stage of that name here; it is
-  sent to stage 0 like any unprefixed adapter, whose modules its names do
-  not match.
+- A Qwen3-Omni `thinker.*` adapter is rejected when the request is
+  submitted (or by `add_lora`): the talker stage's checkpoint has a
+  `thinker` module, no stage of this pipeline serves it, and stage 0's
+  checkpoint has no such module, so the adapter would apply nothing. The
+  check reads each stage's checkpoint names from its safetensors index
+  (local directory or the local HF cache, never a download); when they cannot
+  be read, the adapter goes to stage 0 as before.
 - An adapter file that holds unprefixed weights beside `talker.*` weights
   applies only its talker part, with a warning: save the thinker part as its
   own adapter.

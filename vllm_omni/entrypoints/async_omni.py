@@ -41,7 +41,7 @@ from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
-from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests
+from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests, stage_checkpoint_names
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -1680,6 +1680,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             StageLoRAInfo(
                 getattr(getattr(config, "model_config", None), "model_stage", None),
                 getattr(config, "lora_config", None) is not None,
+                stage_checkpoint_names(getattr(config, "model_config", None)),
             )
             for config in configs
         ]

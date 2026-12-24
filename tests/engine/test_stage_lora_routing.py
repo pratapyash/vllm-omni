@@ -446,6 +446,28 @@ def test_text_thinker_and_talker_stages_each_get_their_own_lora_config(
     assert talker_args["model_stage"] == "talker"
 
 
+def test_stage_lora_info_carries_each_stage_checkpoint_names(mocker: MockerFixture, tmp_path: Path) -> None:
+    """A Qwen3-Omni thinker adapter on a text-thinker pipeline is rejected at submission."""
+    talker_ckpt = tmp_path / "qwen3_omni"
+    talker_ckpt.mkdir()
+    save_file({"thinker.a": torch.zeros(1), "talker.b": torch.zeros(1)}, talker_ckpt / "model.safetensors")
+    thinker_ckpt = tmp_path / "qwen3_5"
+    thinker_ckpt.mkdir()
+    save_file({"model.a": torch.zeros(1), "lm_head.weight": torch.zeros(1)}, thinker_ckpt / "model.safetensors")
+    engine = _engine(mocker)
+    for config, (name, ckpt) in zip(
+        engine.stage_vllm_configs, [("text_thinker", thinker_ckpt), ("talker", talker_ckpt), ("code2wav", talker_ckpt)]
+    ):
+        config.model_config.model_stage, config.model_config.model, config.model_config.revision = name, str(ckpt), None
+
+    info = engine._stage_lora_info()
+
+    assert info[0].checkpoint_names == frozenset({"model", "lm_head"})
+    assert info[1].checkpoint_names == frozenset({"thinker", "talker"})
+    with pytest.raises(ValueError, match="no stage of this pipeline serves"):
+        _submit(engine, None, lora_request=_adapter(tmp_path, "omni-thinker", 9, "thinker"))
+
+
 def test_streaming_updates_are_not_routed(mocker: MockerFixture) -> None:
     """An update's adapter is dropped by vLLM's StreamingUpdate; admission state decides the stages.
 

@@ -9,6 +9,7 @@ An adapter with no stage-prefixed weights goes to the entry stage. A
 stage_lora_requests entry names one stage's adapter and overrides the routed one.
 """
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,7 +19,13 @@ import torch
 from safetensors.torch import save_file
 from vllm.lora.request import LoRARequest
 
-from vllm_omni.lora.stage_routing import StageLoRAInfo, adapter_stage_names, route_stage_lora_requests
+from vllm_omni.lora import stage_routing
+from vllm_omni.lora.stage_routing import (
+    StageLoRAInfo,
+    adapter_stage_names,
+    checkpoint_module_names,
+    route_stage_lora_requests,
+)
 from vllm_omni.model_executor.models.text_thinker_talker.pipeline import (
     TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
     TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
@@ -373,3 +380,99 @@ def test_unprefixed_weights_beside_stage_weights_are_reported(tmp_path: Path, ca
         assert _route(request, stages=stages) == {1: request}
 
     assert "'model'" in caplog.text and "stage_lora_requests" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# An adapter for a checkpoint module that no stage of the pipeline serves
+# ---------------------------------------------------------------------------
+
+_QWEN3_5_CKPT = frozenset({"model", "lm_head", "mtp"})
+_QWEN3_OMNI_CKPT = frozenset({"thinker", "talker", "code2wav"})
+
+
+def _text_thinker_stages_with_checkpoints(entry_ckpt=_QWEN3_5_CKPT, talker_ckpt=_QWEN3_OMNI_CKPT):
+    return (
+        StageLoRAInfo("text_thinker", lora_enabled=True, checkpoint_names=entry_ckpt),
+        StageLoRAInfo("talker", lora_enabled=True, checkpoint_names=talker_ckpt),
+        StageLoRAInfo("code2wav", lora_enabled=False, checkpoint_names=talker_ckpt),
+    )
+
+
+def test_adapter_for_a_module_no_stage_serves_is_rejected(tmp_path: Path) -> None:
+    """A Qwen3-Omni thinker adapter on the Qwen3.5 text-thinker pipeline: the talker
+    checkpoint has a thinker module, but no stage of this pipeline serves it."""
+    request = _adapter(tmp_path, "omni-thinker", _THINKER_KEY)
+
+    with pytest.raises(ValueError, match="'thinker'.*stage 1.*no stage of this pipeline serves"):
+        _route(request, stages=_text_thinker_stages_with_checkpoints())
+
+
+def test_entry_checkpoint_adapter_still_reaches_stage_zero(tmp_path: Path) -> None:
+    request = _adapter(tmp_path, "qwen3_5", *_QWEN3_5_KEYS)
+
+    assert _route(request, stages=_text_thinker_stages_with_checkpoints()) == {0: request}
+
+
+@pytest.mark.parametrize(
+    ("entry_ckpt", "talker_ckpt"),
+    [(None, _QWEN3_OMNI_CKPT), (_QWEN3_5_CKPT, None), (frozenset({"thinker", "model"}), _QWEN3_OMNI_CKPT)],
+    ids=["entry-unknown", "talker-unknown", "entry-has-the-module"],
+)
+def test_adapter_is_not_rejected_without_evidence(tmp_path: Path, entry_ckpt, talker_ckpt) -> None:
+    """No rejection when a checkpoint's names are unknown, or when the entry checkpoint has the module."""
+    request = _adapter(tmp_path, "omni-thinker", _THINKER_KEY)
+
+    stages = _text_thinker_stages_with_checkpoints(entry_ckpt, talker_ckpt)
+    assert _route(request, stages=stages) == {0: request}
+
+
+def test_stage_lora_requests_entry_is_not_checked_against_checkpoints(tmp_path: Path) -> None:
+    """An explicit stage entry is the caller's choice: no routing, so no rejection."""
+    request = _adapter(tmp_path, "omni-thinker", _THINKER_KEY)
+
+    assert _route(None, {0: request}, stages=_text_thinker_stages_with_checkpoints()) == {0: request}
+
+
+def _write_checkpoint(path: Path, keys: list[str], *, sharded: bool) -> None:
+    path.mkdir()
+    tensors = {key: _W.clone() for key in keys}
+    if sharded:
+        save_file(tensors, path / "model-00001-of-00001.safetensors")
+        index = {"weight_map": {key: "model-00001-of-00001.safetensors" for key in keys}}
+        (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    else:
+        save_file(tensors, path / "model.safetensors")
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_checkpoint_module_names_of_a_local_checkpoint(tmp_path: Path, sharded: bool) -> None:
+    ckpt = tmp_path / "ckpt"
+    _write_checkpoint(
+        ckpt, ["thinker.model.embed_tokens.weight", "talker.codec_head.weight", "code2wav.x"], sharded=sharded
+    )
+
+    assert checkpoint_module_names(str(ckpt), None) == _QWEN3_OMNI_CKPT
+
+
+def test_checkpoint_module_names_of_a_hub_id_use_the_local_cache_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "cached"
+    _write_checkpoint(ckpt, ["model.layers.0.mlp.gate_proj.weight", "lm_head.weight"], sharded=True)
+    calls = []
+
+    def from_cache(repo_id, filename, revision=None):
+        calls.append((repo_id, filename, revision))
+        path = ckpt / filename
+        return str(path) if path.exists() else None
+
+    monkeypatch.setattr(stage_routing, "try_to_load_from_cache", from_cache)
+
+    assert checkpoint_module_names("org/model", "abc") == frozenset({"model", "lm_head"})
+    assert calls[0] == ("org/model", "model.safetensors.index.json", "abc")
+
+
+def test_checkpoint_module_names_unknown_when_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stage_routing, "try_to_load_from_cache", lambda *args, **kwargs: None)
+
+    assert checkpoint_module_names("org/missing", None) is None

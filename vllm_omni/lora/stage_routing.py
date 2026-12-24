@@ -30,6 +30,7 @@ from functools import lru_cache
 from typing import Any, NamedTuple
 
 import vllm.envs as envs
+from huggingface_hub import try_to_load_from_cache
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 
@@ -41,10 +42,15 @@ _PICKLED = ("adapter_model.bin", "adapter_model.pt")
 
 
 class StageLoRAInfo(NamedTuple):
-    """What routing needs to know about one stage."""
+    """What routing needs to know about one stage.
+
+    checkpoint_names are the top-level module names of the checkpoint the
+    stage loads (checkpoint_module_names), or None when unknown.
+    """
 
     model_stage: str | None
     lora_enabled: bool
+    checkpoint_names: frozenset[str] | None = None
 
 
 def _safetensors_names(path: str) -> list[str]:
@@ -106,6 +112,55 @@ def _adapter_dir(lora_request: LoRARequest) -> str | None:
     return resolved
 
 
+_INDEX = "model.safetensors.index.json"
+_SINGLE = "model.safetensors"
+
+
+def _checkpoint_file(model: str, revision: str | None, filename: str) -> str | None:
+    if os.path.isdir(model):
+        path = os.path.join(model, filename)
+        return path if os.path.isfile(path) else None
+    # A hub id: the local cache only. The stage engine downloaded the checkpoint
+    # when it started; routing runs on the request path and never downloads.
+    try:
+        path = try_to_load_from_cache(model, filename, revision=revision)
+    except Exception:  # noqa: BLE001 - an id the cache cannot look up
+        return None
+    return path if isinstance(path, str) else None
+
+
+@lru_cache(maxsize=64)
+def checkpoint_module_names(model: str | None, revision: str | None) -> frozenset[str] | None:
+    """Top-level module names of a checkpoint's weights (thinker, talker, model, lm_head, ...).
+
+    Read from the safetensors index, or the header of a single-file
+    checkpoint. None when the checkpoint is not readable here.
+    """
+    if not model:
+        return None
+    try:
+        index = _checkpoint_file(model, revision, _INDEX)
+        if index is not None:
+            with open(index) as f:
+                names = list(json.load(f)["weight_map"])
+        else:
+            single = _checkpoint_file(model, revision, _SINGLE)
+            if single is None:
+                return None
+            names = _safetensors_names(single)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Cannot read the weight names of checkpoint %s: %s", model, exc)
+        return None
+    return frozenset(name.split(".", 1)[0] for name in names)
+
+
+def stage_checkpoint_names(model_config: Any) -> frozenset[str] | None:
+    """checkpoint_module_names of a stage's model config (model and revision)."""
+    if model_config is None:
+        return None
+    return checkpoint_module_names(getattr(model_config, "model", None), getattr(model_config, "revision", None))
+
+
 def adapter_stage_names(lora_request: LoRARequest) -> frozenset[str] | None:
     """Top-level module names of an adapter's weights (thinker, talker, model, ...).
 
@@ -131,6 +186,34 @@ def adapter_stage_names(lora_request: LoRARequest) -> frozenset[str] | None:
     return None
 
 
+def _reject_unserved_modules(
+    lora_request: LoRARequest, names: frozenset[str] | None, stages: Sequence[StageLoRAInfo], entry_stage_id: int
+) -> None:
+    """Reject an adapter for a module of a pipeline checkpoint that no stage serves.
+
+    Such an adapter matches no stage, so it would go to the entry stage, whose
+    modules its names do not match: vLLM would load it and apply nothing (a
+    Qwen3-Omni thinker adapter on a text-thinker pipeline, whose talker stage
+    loads the Qwen3-Omni checkpoint). Only with evidence: the entry stage's
+    checkpoint names are known and share no name with the adapter, and another
+    stage's checkpoint has the adapter's modules.
+    """
+    entry_ckpt = stages[entry_stage_id].checkpoint_names
+    if not names or entry_ckpt is None or names & entry_ckpt:
+        return
+    for stage_id, stage in enumerate(stages):
+        if stage_id == entry_stage_id or not stage.checkpoint_names:
+            continue
+        found = sorted(names & stage.checkpoint_names)
+        if found:
+            raise ValueError(
+                f"LoRA adapter {lora_request.lora_name!r} has weights for {', '.join(map(repr, found))}, a module "
+                f"of the checkpoint of stage {stage_id} ({stage.model_stage}) that no stage of this pipeline serves "
+                f"(stages: {', '.join(str(s.model_stage) for s in stages)}); it would apply nothing. Use an "
+                "adapter trained on the model of the stage it is for"
+            )
+
+
 def _routed_stages(
     lora_request: LoRARequest, stages: Sequence[StageLoRAInfo], entry_stage_id: int, final_stage_id: int
 ) -> list[int]:
@@ -143,6 +226,7 @@ def _routed_stages(
             lora_request.lora_name,
         )
     if not names or not (names & pipeline_names):
+        _reject_unserved_modules(lora_request, names, stages, entry_stage_id)
         # No stage-prefixed weights: the entry stage, and every running stage
         # of the same name (the decode stage of a prefill-decode split).
         entry_name = stages[entry_stage_id].model_stage
