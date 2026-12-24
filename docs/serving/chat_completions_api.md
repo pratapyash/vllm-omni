@@ -115,6 +115,48 @@ on those library defaults should now provide the desired values explicitly.
 Diffusion stage dictionaries retain their existing replacement semantics;
 omitted diffusion stages retain their deployment defaults.
 
+## Speaking Given Text
+
+On a Thinker-Talker pipeline whose Talker can read text, a request can have
+the Talker speak a text of your choosing, word for word, instead of the
+Thinker's reply. This turns the pipeline into a text-to-speech service
+without a second deployment. It works on Qwen3-Omni (`qwen3_omni_moe`) and on
+the text-Thinker pipelines (`text_thinker_talker_*`, for example
+`text_thinker_talker_qwen3_5`).
+
+Put the text in `additional_information.speak_text` and pick the voice with
+`speaker` (or `voice`). Request audio output:
+
+```bash
+curl http://localhost:8091/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Read this out."}],
+    "modalities": ["text", "audio"],
+    "speaker": "chelsie",
+    "additional_information": {"speak_text": "Good morning! Today we will practise ordering coffee."}
+  }'
+```
+
+The request still needs `messages`. The Thinker runs over them for one token
+only, and its reply is neither spoken nor returned: the response's text is
+the given text, finished with `stop`, and its audio speaks it. A pipeline's
+other per-request controls, such as `speaker`, apply as usual.
+
+The server returns a `400` when:
+
+- `speak_text` is not a non-blank string;
+- the request does not ask for audio (for example `"modalities": ["text"]`);
+- the pipeline's Thinker cannot hand given text to its Talker;
+- the request is resumable (streaming input);
+- the text is longer than the Talker can speak: at most one character per
+  Talker token, bounded by the Talker stage's `max_tokens` and
+  `max_model_len`.
+
+The same key works offline: pass
+`additional_information={"speak_text": [text], "speaker": [voice]}` in the
+prompt given to `AsyncOmni.generate` with audio among the output modalities.
+
 ## Batch Requests
 
 `POST /v1/chat/completions/batch` accepts the same shared generation fields,
