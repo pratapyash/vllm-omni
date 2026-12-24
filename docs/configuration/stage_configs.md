@@ -629,11 +629,17 @@ stages:
 
 Per turn, the caller chooses:
 
-- Thinking on or off: the prompt. For Qwen3.5, the chat template's
-  `enable_thinking` (on when unset); on the OpenAI server,
-  `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort: "none"`.
-  Qwen3.5's template has no other thinking options; `reasoning_effort` levels
-  other than `none` change nothing.
+- Thinking on or off: the prompt. Qwen3.5's chat template thinks unless
+  `enable_thinking` is false, so `text_thinker_talker_qwen3_5.yaml` turns it
+  off by default with a deploy-level `default_chat_template_kwargs:
+  {enable_thinking: false}`. The OpenAI server applies these defaults under its
+  own `--default-chat-template-kwargs`; a request turns thinking on with
+  `chat_template_kwargs: {"enable_thinking": true}` or any `reasoning_effort`
+  other than `"none"`. A caller that renders its own prompt (`AsyncOmni.generate`
+  or `Omni.generate` with text or token ids) chooses by its own render: pass
+  `enable_thinking=False` unless the turn should think. Qwen3.5's template has
+  no other thinking options, so the effort level itself changes nothing beyond
+  on or off.
 - A cap on the reasoning: `thinking_token_budget` in the thinking stage's
   `SamplingParams`. Keep it below that stage's `max_tokens`, or a reply cut
   inside its reasoning has no answer.
