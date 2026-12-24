@@ -77,6 +77,7 @@ def _output(token_ids, sampled=None):
 def _run_turn(tokens, *, publish, max_tokens=64, prefill_chunks=(len(PROMPT),), manager=None):
     manager = _Manager() if manager is None else manager
     rows, chunks, start = [], 0, 0
+    manager.sent = []  # every payload sent, in order
     for i, size in enumerate(prefill_chunks):
         last = i == len(prefill_chunks) - 1
         sampled = _embed(tokens[0]) if last else torch.empty(0, dtype=torch.bfloat16)
@@ -85,6 +86,7 @@ def _run_turn(tokens, *, publish, max_tokens=64, prefill_chunks=(len(PROMPT),), 
         start += size
         if payload is not None:
             chunks += 1
+            manager.sent.append(payload)
             rows.extend(payload.embed.prefill[len(PROMPT) :])
     for step in range(1, len(tokens)):
         history = manager.put_req_chunk["r"] == 0
@@ -94,6 +96,7 @@ def _run_turn(tokens, *, publish, max_tokens=64, prefill_chunks=(len(PROMPT),), 
         if payload is None:
             continue
         chunks += 1
+        manager.sent.append(payload)
         rows.extend(payload.embed.prefill[len(PROMPT) :] if payload.embed.prefill is not None else payload.embed.decode)
     return [int(row[0]) for row in rows], chunks, manager
 
@@ -199,6 +202,7 @@ def test_one_preface_token_is_kept_when_chunk_zero_samples_the_marker(publish):
     rows, _chunks, manager = _run_turn([11, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=publish)
     assert rows == [11]
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
+    assert not any(payload.meta.talker_no_speech for payload in manager.sent)
 
 
 @pytest.mark.parametrize("publish", [True, False])
@@ -207,6 +211,8 @@ def test_tool_call_as_the_first_token_forwards_no_speech(publish):
     # Prompt prefill goes out so chunk_id can advance. No generated token does.
     assert rows == []
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
+    # Nothing to speak: the Talker ends the request with no frame.
+    assert manager.sent[0].meta.talker_no_speech is True
 
 
 @pytest.mark.parametrize("consumed", [False, True])
@@ -232,6 +238,8 @@ def test_speculative_tool_span_keeps_only_spoken_rows(consumed, first_chunk, pre
     if first_chunk:
         assert output is not None
         assert output.ids.all == PROMPT + preface[:1]
+        # A tool call with nothing before it leaves the Talker nothing to speak.
+        assert bool(output.meta.talker_no_speech) is (not preface)
         assert output.embed.prefill.shape[0] == len(PROMPT) + min(1, len(preface))
         assert output.embed.decode.shape[0] == max(0, len(preface) - 1)
         if preface:

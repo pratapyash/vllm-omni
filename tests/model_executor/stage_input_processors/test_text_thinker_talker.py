@@ -679,6 +679,72 @@ def test_qwen3_5_reply_without_a_think_span(talker, qwen3_5):
     assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
 
 
+def _qwen3_5_prompt(qwen3_5, *, thinking: bool, history: bool = False) -> list[int]:
+    """The tail of a Qwen3.5 chat-template prompt: the generation prompt opens a
+    think span with thinking on, and opens and closes it with thinking off. An
+    earlier assistant turn keeps its own closed span."""
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    open_id, close_id = qwen3_5.ids["<think>"], qwen3_5.ids["</think>"]
+    ids = encode("user: hi\n")
+    if history:
+        ids += [open_id, *encode("\nearlier thought\n"), close_id, *encode("\n\nearlier answer\n")]
+    ids += encode("assistant\n") + [open_id, *encode("\n")]
+    if not thinking:
+        ids += [*encode("\n"), close_id, *encode("\n\n")]
+    return ids
+
+
+def _prompted(prompt_ids):
+    return lambda output_ids: SimpleNamespace(**vars(_request(output_ids)), prompt_token_ids=list(prompt_ids))
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_qwen3_5_thinking_on_keeps_the_reasoning_from_the_talker(talker, qwen3_5, history):
+    """Thinking on: the prompt ends inside the think span, so the reply starts
+    with reasoning and has only the closing marker. The Talker gets the answer."""
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    reasoning = encode("Get the trust now, the system is running")
+    output = [*reasoning, qwen3_5.ids["</think>"], *encode("\n\n" + REPLY), qwen3_5.ids["<|im_end|>"]]
+    prompt = _qwen3_5_prompt(qwen3_5, thinking=True, history=history)
+
+    payloads = _qwen3_5_payloads(talker, qwen3_5, output, request=_prompted(prompt))
+
+    assert all(payload is None for payload in payloads[: len(reasoning) + 1])
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert not any(p.meta.talker_no_speech for p in payloads if p is not None)
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_qwen3_5_thinking_off_prompt_speaks_the_whole_reply(talker, qwen3_5, history):
+    ids = [*qwen3_5.tokenizer.encode(REPLY, add_special_tokens=False), qwen3_5.ids["<|im_end|>"]]
+    prompt = _qwen3_5_prompt(qwen3_5, thinking=False, history=history)
+
+    payloads = _qwen3_5_payloads(talker, qwen3_5, ids, request=_prompted(prompt))
+
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+
+
+def test_qwen3_5_reply_that_never_leaves_its_thinking_is_silent(talker, qwen3_5):
+    """Thinking on and the reply ends before </think> (max_tokens): nothing is spoken."""
+    reasoning = qwen3_5.tokenizer.encode("Get the trust now, the system is running", add_special_tokens=False)
+    prompt = _qwen3_5_prompt(qwen3_5, thinking=True)
+
+    payloads = _qwen3_5_payloads(talker, qwen3_5, reasoning, request=_prompted(prompt))
+
+    assert _sent(payloads) == []
+    assert payloads[-1].meta.finished.item() is True
+    # The Talker ends this request with no frame (talker_reply_is_empty).
+    assert payloads[-1].meta.talker_no_speech is True
+
+
+def test_prompt_opens_a_thought():
+    assert ttt.prompt_opens_thought([5, 1, 7], 1, 2) is True
+    assert ttt.prompt_opens_thought([1, 7, 2, 7], 1, 2) is False
+    assert ttt.prompt_opens_thought([1, 2, 1, 7], 1, 2) is True
+    assert ttt.prompt_opens_thought([7, 7], 1, 2) is False
+    assert ttt.prompt_opens_thought([1, 7], None, 2) is False
+
+
 def test_qwen3_5_given_text_is_spoken_without_reading_stage0(talker, qwen3_5, monkeypatch):
     """speak_text on a text-only stage 0: no multimodal output, no decoder."""
 

@@ -4,6 +4,8 @@
 
 import dataclasses
 import importlib
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -219,3 +221,75 @@ def test_overlay_moves_the_talker_checkpoint(monkeypatch, tmp_path):
     extra = get_stage_connector_spec(transfer, stage_id=0, async_chunk=True)["extra"]
     assert extra[TALKER_MODEL_KEY] == "/models/talker"
     assert extra["codec_chunk_frames"] == 25
+
+
+# ----- Stage 0 thinking: a per-stage reasoning parser for thinking_token_budget
+
+
+def _stage_engine_args(stage):
+    from vllm_omni.engine import stage_init_utils
+
+    return stage_init_utils.build_engine_args_dict_from_omni_stage_config(stage, model="/models/thinker")
+
+
+def test_qwen3_5_deploy_sets_the_qwen3_reasoning_parser_on_stage0_only(monkeypatch):
+    """thinking_token_budget needs a reasoning config on the stage that thinks."""
+    from vllm_omni.engine import stage_init_utils
+
+    monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
+    _, deploy = _deploy(monkeypatch, "qwen3_5")
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[_key("qwen3_5")], user_deploy_config=deploy, cli_overrides={"model": "/models/thinker"}
+    )
+    thinker, talker, code2wav = (config.stage_by_id(i) for i in range(3))
+    assert thinker.reasoning_parser == "qwen3"
+    # The budget's forced end: a transition sentence, then the closing marker.
+    end = _stage_engine_args(thinker)["reasoning_config"]["reasoning_end_str"]
+    assert end.startswith("\n\nConsidering the limited time") and end.endswith("</think>\n\n")
+    assert talker.reasoning_parser is None and code2wav.reasoning_parser is None
+    assert _stage_engine_args(thinker)["reasoning_parser"] == "qwen3"
+    assert "reasoning_parser" not in _stage_engine_args(talker)
+
+
+def test_stage_reasoning_config_reaches_the_engine_args_as_a_reasoning_config(monkeypatch, tmp_path):
+    """A stage's reasoning_config (for example the text forced when the budget
+    runs out) becomes vLLM's ReasoningConfig, which EngineArgs then completes
+    with the stage's reasoning_parser."""
+    from vllm.config.reasoning import ReasoningConfig
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_omni.engine import stage_init_utils
+
+    monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
+    end = "\n\nTime to answer.\n</think>\n\n"
+    deploy_path = tmp_path / "thinking.yaml"
+    deploy_path.write_text(
+        "pipeline: text_thinker_talker_qwen3_5\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    reasoning_parser: qwen3\n"
+        "    reasoning_config:\n"
+        f"      reasoning_end_str: {json.dumps(end)}\n"
+    )
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[_key("qwen3_5")],
+        deploy_config_path=str(deploy_path),
+        cli_overrides={"model": "/models/thinker"},
+    )
+
+    args = _stage_engine_args(config.stage_by_id(0))
+
+    # The engine args keep the mapping, as the legacy path does; the engine
+    # builder turns it into vLLM's ReasoningConfig (coerce_reasoning_config).
+    assert args["reasoning_config"] == {"reasoning_end_str": end}
+    coerced = stage_init_utils.coerce_reasoning_config(dict(args))
+    assert isinstance(coerced["reasoning_config"], ReasoningConfig)
+    assert coerced["reasoning_config"].reasoning_end_str == end
+    # EngineArgs' own step, on a plain object: constructing EngineArgs resolves
+    # its default model from the hub.
+    engine_args = SimpleNamespace(
+        reasoning_parser=coerced["reasoning_parser"], reasoning_config=coerced["reasoning_config"]
+    )
+    EngineArgs._set_default_reasoning_config_args(engine_args)
+    assert engine_args.reasoning_config.reasoning_parser == "qwen3"
+    assert "reasoning_config" not in _stage_engine_args(config.stage_by_id(1))

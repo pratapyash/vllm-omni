@@ -730,6 +730,8 @@ def thinker2talker_async_chunk(
                         finished=torch.tensor(is_finished, dtype=torch.bool),
                         decode_span=True,
                         committed_token_count=len(committed_ids),
+                        # A tool call with no speech before it: nothing to speak.
+                        talker_no_speech=True if not committed_ids else None,
                     ),
                     embed=EmbeddingsStruct(
                         prefill=torch.cat((saved_prefill, thinker_emb[:1].detach().cpu()), dim=0),
@@ -826,6 +828,12 @@ def thinker2talker_async_chunk(
         ):
             transfer_manager.request_payload[request_id] = to_dict(payload)
             return None
+        # A <tool_call> first token released the prompt with no spoken row:
+        # the speech is cut, so the Talker has nothing to say this turn.
+        if _tool_speech_is_cut(transfer_manager, request_id) and payload.embed.prefill.shape[0] <= len(
+            prompt_token_ids
+        ):
+            payload.meta.talker_no_speech = True
         # Resumable sessions keep both tensors: their later segment chunks
         # still send hidden_states.output, which the Talker concatenates.
         if not request.resumable:

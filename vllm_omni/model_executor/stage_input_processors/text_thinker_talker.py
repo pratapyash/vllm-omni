@@ -127,8 +127,12 @@ class TextBridge:
         qwen_stream: Any,
         stop: Sequence[str] = (),
         include_stop: bool = False,
+        prefix: Sequence[int] = (),
     ) -> None:
         self.decode = decode
+        # Stage-0 ids the reply continues from: the open thought marker when
+        # the prompt ends inside a think span.
+        self.prefix = [int(t) for t in prefix]
         self.is_text_id = is_text_id
         self.qwen = qwen_stream
         self.stop = tuple(s for s in stop if s)
@@ -158,7 +162,7 @@ class TextBridge:
         """Feed the request's full output ids so far; return the new Qwen ids."""
         if self.closed:
             return []
-        text = self.decode([int(t) for t in stage0_output_ids if self.is_text_id(int(t))])
+        text = self.decode([*self.prefix, *(int(t) for t in stage0_output_ids if self.is_text_id(int(t)))])
         spoken, ended = self._spoken(text, is_finished)
         if not spoken.startswith(self.released):
             # Detokenizing a longer id list rewrote text already released.
@@ -199,6 +203,8 @@ class TalkerChunk:
     tts_bos: torch.Tensor | None = None
     tts_eos: torch.Tensor | None = None
     tts_pad: torch.Tensor | None = None
+    # Chunk 0 of a reply with no text: the Talker speaks nothing.
+    no_speech: bool = False
 
 
 class Layout:
@@ -237,6 +243,7 @@ class Layout:
             tts_bos=tts_bos,
             tts_eos=tts_eos,
             tts_pad=tts_pad,
+            no_speech=not qwen_ids,
         )
 
     def chunk(self, qwen_ids: Sequence[int], is_finished: bool) -> TalkerChunk | None:
@@ -324,6 +331,25 @@ def without_channel_spans(ids: Sequence[int], open_id: int | None, close_id: int
     return visible
 
 
+def prompt_opens_thought(prompt_ids: Sequence[int], open_id: int | None, close_id: int | None) -> bool:
+    """Whether a prompt ends inside a thought span, so the reply starts in one.
+
+    Qwen3.5's chat template with thinking on ends the generation prompt with
+    an open <think>: the reply holds the reasoning and only the closing
+    marker. With thinking off the prompt closes the span itself. Spans of
+    earlier turns are closed, so the last marker decides.
+    """
+    if open_id is None:
+        return False
+    last_open = last_close = -1
+    for index, token_id in enumerate(prompt_ids):
+        if token_id == open_id:
+            last_open = index
+        elif token_id == close_id:
+            last_close = index
+    return last_open > last_close
+
+
 def _gemma4_text_decoder(model: str, revision: str | None) -> TextDecoder:
     """Gemma 4: the raw tokenizers decoder, thought channels cut.
 
@@ -355,8 +381,10 @@ def _qwen3_5_text_decoder(model: str, revision: str | None) -> TextDecoder:
 
     Every id from <|endoftext|> up is control (ChatML, tool and vision
     markers). <think> and </think> are added tokens that are not special, so
-    they pass is_text_id for decode to cut the span; a prompt rendered with
-    thinking off closes the span itself and the reply holds none.
+    they pass is_text_id for decode to cut the span. A prompt rendered with
+    thinking off closes the span itself and the reply holds none; with
+    thinking on the prompt opens it and the reply holds the reasoning and the
+    closing marker only (prompt_opens_thought).
     """
     tokenizer = Tokenizer.from_file(_checkpoint_file(model, "tokenizer.json", revision))
     first_control_id = tokenizer.token_to_id("<|endoftext|>")
@@ -368,11 +396,16 @@ def _qwen3_5_text_decoder(model: str, revision: str | None) -> TextDecoder:
 
     def decode(ids: list[int]) -> str:
         visible = [i for i in without_channel_spans(ids, open_id, close_id) if i not in markers]
-        return tokenizer.decode(visible, skip_special_tokens=True)
+        text = tokenizer.decode(visible, skip_special_tokens=True)
+        # The answer after a think span starts with the template's blank line.
+        return text.lstrip() if open_id is not None and open_id in ids else text
 
     def is_text_id(token_id: int) -> bool:
         return 0 <= token_id < first_control_id or token_id in markers
 
+    # Read by _new_bridge: a prompt that ends inside a think span (thinking on)
+    # starts the reply inside it.
+    decode.thought_marker_ids = (open_id, close_id)  # type: ignore[attr-defined]
     return decode, is_text_id
 
 
@@ -507,7 +540,12 @@ def _new_bridge(family: str, transfer_manager: Any, talker: TalkerResources, req
         return GivenText(talker.spec.create_stream()._encode_text(speak_text, final=True))
     decode, is_text_id = _stage0_text_decoder(family, transfer_manager._get_model_config())
     stop, include_stop = _stop_strings(request)
-    return TextBridge(decode, is_text_id, talker.spec.create_stream(), stop=stop, include_stop=include_stop)
+    markers = getattr(decode, "thought_marker_ids", None)
+    prompt_ids = getattr(request, "prompt_token_ids", None) or ()
+    prefix = [markers[0]] if markers and prompt_opens_thought(prompt_ids, *markers) else []
+    return TextBridge(
+        decode, is_text_id, talker.spec.create_stream(), stop=stop, include_stop=include_stop, prefix=prefix
+    )
 
 
 def _payload(
@@ -522,7 +560,9 @@ def _payload(
         return OmniPayloadStruct(embed=embed, meta=MetaStruct(finished=finished), speaker=speaker, language=language)
     # The Talker takes its hidden-state rows from embed.prefill; none is read
     # because the prompt has no user turn.
-    meta = MetaStruct(finished=finished, prefill_holds_accept_hidden=True)
+    meta = MetaStruct(
+        finished=finished, prefill_holds_accept_hidden=True, talker_no_speech=True if chunk.no_speech else None
+    )
     return OmniPayloadStruct(
         embed=EmbeddingsStruct(
             prefill=chunk.prefill,

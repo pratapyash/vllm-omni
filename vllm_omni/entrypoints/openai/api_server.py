@@ -898,6 +898,38 @@ async def _resolve_chat_template(engine_client: EngineClient, args: Namespace) -
     return resolved_chat_template
 
 
+def _resolve_default_chat_template_kwargs(engine_client: Any, args: Namespace) -> dict[str, Any]:
+    """Chat-template defaults: the deploy config's, under the CLI's.
+
+    The selected deploy YAML (engine_client.config_path, including the model's
+    default one) may set default_chat_template_kwargs, for example
+    enable_thinking false for a pipeline whose model thinks unless told not to.
+    --default-chat-template-kwargs overrides it key by key, and a request's own
+    chat_template_kwargs or reasoning_effort override both.
+    """
+    deploy_path = getattr(engine_client, "config_path", None)
+    deploy_defaults = load_deploy_config(deploy_path).default_chat_template_kwargs if deploy_path else None
+    return {**(deploy_defaults or {}), **resolve_default_chat_template_kwargs(args)}
+
+
+def _apply_deploy_reasoning_parser(engine_client: Any, args: Namespace) -> None:
+    """Use the deploy config's default_reasoning_parser when --reasoning-parser is not given.
+
+    The server parses responses with args.structured_outputs_config.reasoning_parser
+    (filled from --reasoning-parser at startup). A pipeline whose model writes
+    its reasoning before </think> names its parser in the deploy YAML, so the
+    reasoning goes to reasoning_content rather than content; the CLI flag wins.
+    """
+    structured = getattr(args, "structured_outputs_config", None)
+    if structured is None or structured.reasoning_parser:
+        return
+    deploy_path = getattr(engine_client, "config_path", None)
+    parser = load_deploy_config(deploy_path).default_reasoning_parser if deploy_path else None
+    if parser:
+        structured.reasoning_parser = parser
+        logger.info("Response reasoning parser %s from the deploy config", parser)
+
+
 def _init_chat_services(
     engine_client: EngineClient,
     state: State,
@@ -909,13 +941,14 @@ def _init_chat_services(
     enable_batch: bool,
 ) -> None:
     """Share chat setup while callers retain capability and endpoint gating."""
+    _apply_deploy_reasoning_parser(engine_client, args)
     # Serving classes cache system_fingerprint at init. Match upstream
     # init_generate_state: configure the mode before those constructors run.
     set_default_fingerprint_mode(
         getattr(args, "fingerprint_mode", "full"),
         getattr(args, "fingerprint_value", None),
     )
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    default_chat_template_kwargs = _resolve_default_chat_template_kwargs(engine_client, args)
     # Pin CLI fields. getattr keeps test namespaces that predate these flags
     # on the same disabled defaults the upstream constructors use.
     trust_request_mm_kwargs = getattr(args, "trust_request_mm_kwargs", False)
@@ -1018,6 +1051,7 @@ async def omni_init_app_state(
     # settings need not be carried through the engine or stage configurations.
     deploy_path = getattr(engine_client, "config_path", None)
     speech_cache_config = load_deploy_config(deploy_path).speech_cache if deploy_path else SpeechCacheConfig()
+    _apply_deploy_reasoning_parser(engine_client, args)
 
     # Get vllm_config from engine_client (following 0.14.0 pattern)
     vllm_config = await openai_app_state._get_vllm_config(engine_client)
@@ -1169,7 +1203,7 @@ async def omni_init_app_state(
     state.vllm_config = vllm_config
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    default_chat_template_kwargs = _resolve_default_chat_template_kwargs(engine_client, args)
     tool_strict_level = getattr(args, "tool_strict_level", None)
 
     chat_template_config = ChatTemplateConfig(

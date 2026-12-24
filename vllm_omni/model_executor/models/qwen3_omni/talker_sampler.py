@@ -34,8 +34,12 @@ logger = init_logger(__name__)
 class Qwen3OmniTalkerSampler(OmniSampler):
     """Route seeded Talker rows through V1's per-request exponential sampler."""
 
-    def __init__(self, base_sampler: Sampler):
+    def __init__(self, base_sampler: Sampler, no_speech: set[str] | None = None, codec_eos_token_id: int | None = None):
         super().__init__(base_sampler)
+        # Request ids whose reply has nothing to speak, filled by the Talker's
+        # prefill (talker_reply_is_empty); each samples the codec EOS once.
+        self._no_speech = no_speech if no_speech is not None else set()
+        self._codec_eos_token_id = codec_eos_token_id
         # Seeded rows use native masking even when upstream selects FlashInfer.
         # Declare its kernels while the runner collects custom-sampler warmups.
         register_top_k_top_p_warmups()
@@ -59,6 +63,7 @@ class Qwen3OmniTalkerSampler(OmniSampler):
         self._generators[req_idx] = generator
 
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
+        self._end_requests_with_no_speech(logits, input_batch)
         # Upstream samples a row for every request, then drops the token of an
         # unfinished chunked prefill. Like V1, that draw must not advance the
         # request's stream, or the token budget would shift every later draw.
@@ -67,6 +72,32 @@ class Qwen3OmniTalkerSampler(OmniSampler):
         for generator, state in held:
             generator.set_state(state)
         return output
+
+    def _end_requests_with_no_speech(self, logits: torch.Tensor, input_batch: InputBatch) -> None:
+        """Give each no-speech request's row the codec EOS as its only token.
+
+        Its first sampled token then stops it, before any codec frame. A row of
+        an unfinished chunked prefill is masked too, but its token is dropped,
+        so the request keeps its flag for the step that counts. Rows that do
+        not map one per request (speculative layouts) are left alone.
+        """
+        if not self._no_speech or self._codec_eos_token_id is None:
+            return
+        num_reqs = int(input_batch.num_reqs)
+        if logits.shape[0] != num_reqs:
+            return
+        req_ids = list(input_batch.req_ids[:num_reqs])
+        rows = [row for row, req_id in enumerate(req_ids) if req_id in self._no_speech]
+        if not rows:
+            return
+        index = torch.tensor(rows, dtype=torch.long, device=logits.device)
+        logits.index_fill_(0, index, float("-inf"))
+        logits[index, self._codec_eos_token_id] = 0.0
+        seq_lens = input_batch.num_computed_prefill_tokens_np[:num_reqs] + input_batch.num_scheduled_tokens[:num_reqs]
+        unfinished = seq_lens < input_batch.prefill_len_np[:num_reqs]
+        for row in rows:
+            if not unfinished[row]:
+                self._no_speech.discard(req_ids[row])
 
     def _unfinished_prefill_generators(self, input_batch: InputBatch) -> list[torch.Generator]:
         if not self._generators or not input_batch.has_prefill:
@@ -159,5 +190,7 @@ class Qwen3OmniTalkerSampler(OmniSampler):
         return sampled, masked
 
 
-def mrv2_talker_sampler(sampler: Any) -> tuple[Qwen3OmniTalkerSampler, None]:
-    return Qwen3OmniTalkerSampler(sampler), None
+def mrv2_talker_sampler(
+    sampler: Any, no_speech: set[str] | None = None, codec_eos_token_id: int | None = None
+) -> tuple[Qwen3OmniTalkerSampler, None]:
+    return Qwen3OmniTalkerSampler(sampler, no_speech=no_speech, codec_eos_token_id=codec_eos_token_id), None

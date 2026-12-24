@@ -24,6 +24,17 @@
 # adapters, rank 4); each stage's LoRA memory comes out of its own share.
 # Routing and limits: docs/design/feature/lora.md.
 pipeline: text_thinker_talker_qwen3_5
+# Thinking is off by default: the OpenAI server renders the chat template with
+# enable_thinking false (the closed think span) unless a request asks for it
+# with chat_template_kwargs {"enable_thinking": true} or a reasoning_effort
+# other than "none". A caller that renders its own prompt (AsyncOmni / Omni
+# generate with text or token ids) chooses by its own render.
+default_chat_template_kwargs:
+  enable_thinking: false
+# The OpenAI server's response parser when it runs without --reasoning-parser:
+# a turn that thinks returns its reasoning in reasoning_content, not content.
+# With thinking off the reply stays in content.
+default_reasoning_parser: qwen3
 model_runner: v2
 async_chunk: true
 trust_remote_code: true
@@ -43,6 +54,20 @@ connectors:
 stages:
   - stage_id: 0
     devices: "0"
+    # Thinking is chosen per turn by the prompt (off by default, see
+    # default_chat_template_kwargs above): enable_thinking false closes the
+    # think span in the prompt; true opens one and the reply starts with the
+    # reasoning. The Talker speaks only the answer after </think> either way.
+    # The parser lets a request cap its reasoning with
+    # SamplingParams.thinking_token_budget; it changes nothing for a request
+    # without one. At the budget vLLM forces reasoning_end_str. A bare
+    # </think> lets Qwen3.5 carry on reasoning after it, which the Talker then
+    # speaks (seen at a 32-token budget); the transition sentence before it,
+    # Qwen's own budget wording, makes the model answer. It sits inside the
+    # think span, so it is not spoken.
+    reasoning_parser: qwen3
+    reasoning_config:
+      reasoning_end_str: "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
     # Text in, text out: no item of any modality, so the vision tower is
     # never profiled or fed.
     limit_mm_per_prompt:

@@ -613,6 +613,58 @@ The equivalent CLI and Python forms are
 
 The design is described in [LoRA](../design/feature/lora.md).
 
+### Thinking on LLM stages
+
+AR and generation stage entries accept `reasoning_parser` (a vLLM reasoning
+parser name, such as `qwen3`) and `reasoning_config` (vLLM's
+`ReasoningConfig` fields, for example `reasoning_end_str`, the text forced when
+a budget runs out). They give that stage's engine the reasoning config a
+request's `SamplingParams.thinking_token_budget` needs; a request without a
+budget is unchanged. The top-level `--reasoning-parser` stays the API server's
+response parser and is not passed to the stages.
+
+```yaml
+stages:
+  - stage_id: 0
+    reasoning_parser: qwen3
+    reasoning_config:
+      reasoning_end_str: "\n\nTime to answer.\n</think>\n\n"
+```
+
+Per turn, the caller chooses:
+
+- Thinking on or off: the prompt. Qwen3.5's chat template thinks unless
+  `enable_thinking` is false, so `text_thinker_talker_qwen3_5.yaml` turns it
+  off by default with a deploy-level `default_chat_template_kwargs:
+  {enable_thinking: false}`. The OpenAI server applies these defaults under its
+  own `--default-chat-template-kwargs`; a request turns thinking on with
+  `chat_template_kwargs: {"enable_thinking": true}` or any `reasoning_effort`
+  other than `"none"`. A caller that renders its own prompt (`AsyncOmni.generate`
+  or `Omni.generate` with text or token ids) chooses by its own render: pass
+  `enable_thinking=False` unless the turn should think. Qwen3.5's template has
+  no other thinking options, so the effort level itself changes nothing beyond
+  on or off.
+- A cap on the reasoning: `thinking_token_budget` in the thinking stage's
+  `SamplingParams`. Keep it below that stage's `max_tokens`, or a reply cut
+  inside its reasoning has no answer.
+
+In the `text_thinker_talker_*` pipelines the Talker speaks only the answer: the
+stage-0 handoff cuts the think span, and it reads the prompt to tell a reply
+that starts inside one (thinking on, where the prompt opens `<think>`) from one
+that does not. A reply with nothing to speak (it never leaves its reasoning, a
+tool-call-only turn, an empty reply) is silent: the Qwen3-Omni Talker's first
+sampled token is the codec end of speech, so no frame is decoded. Stage 0's
+text output still holds the reasoning; `AsyncOmni` / `Omni` callers split it
+at `</think>`. `text_thinker_talker_qwen3_5.yaml` sets `reasoning_parser: qwen3`
+on stage 0.
+
+On the OpenAI server, a deploy-level `default_reasoning_parser` names the
+response reasoning parser used when the server runs without
+`--reasoning-parser` (the flag wins). `text_thinker_talker_qwen3_5.yaml` sets
+`qwen3`, so a turn that thinks returns its reasoning in `reasoning_content` and
+the answer in `content`, also when streaming; with thinking off the reply stays
+in `content`.
+
 ### Worked override example
 
 Starting from the bundled `vllm_omni/deploy/qwen3_omni_moe.yaml`:
