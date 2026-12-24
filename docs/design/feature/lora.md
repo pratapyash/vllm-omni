@@ -86,7 +86,9 @@ which stages it is for (`vllm_omni/lora/stage_routing.py`):
   prefill-decode split). So does one whose weights cannot be read where the
   request is submitted (a tensorizer adapter, a path only the stage hosts can
   see), with a warning once per adapter: name its stages with
-  `stage_lora_requests`. A hub repo id is resolved once per adapter.
+  `stage_lora_requests`. A hub repo id is read from the local HF cache and
+  never downloaded on the request path: until a stage has downloaded it, it
+  routes like an unreadable adapter.
 - An adapter for stages the request does not run (a talker adapter on a
   text-only request) is not attached anywhere.
 - When some of the adapter's stages lack `enable_lora`, that part is not
