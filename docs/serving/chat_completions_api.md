@@ -124,6 +124,12 @@ without a second deployment. It works on Qwen3-Omni (`qwen3_omni_moe`) and on
 the text-Thinker pipelines (`text_thinker_talker_*`, for example
 `text_thinker_talker_qwen3_5`).
 
+!!! warning
+    On Qwen3-Omni, only a Thinker without speculative decoding reads
+    `speak_text`. With MTP or another speculative method on the Thinker, the
+    request is accepted with no error but speaks the Thinker's own one-token
+    reply instead of the given text.
+
 Put the text in `additional_information.speak_text` and pick the voice with
 `speaker` (or `voice`). Request audio output:
 
@@ -151,7 +157,8 @@ The server returns a `400` when:
 - the request is resumable (streaming input);
 - the text is longer than the Talker can speak: at most one character per
   Talker token, bounded by the Talker stage's `max_tokens` and
-  `max_model_len`.
+  `max_model_len`. This is a coarse bound, not a guarantee: a text in a
+  denser script can pass it and still be cut short.
 
 The same key works offline: pass
 `additional_information={"speak_text": [text], "speaker": [voice]}` in the
