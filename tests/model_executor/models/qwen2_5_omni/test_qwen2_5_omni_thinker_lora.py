@@ -40,6 +40,18 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+
+@pytest.fixture(autouse=True)
+def _cpu_punica_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests run the LoRA layers on CPU tensors. On a CUDA machine vLLM
+    would pick its GPU punica kernels, which have no CPU implementation."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform, "get_punica_wrapper", lambda: "vllm.lora.punica_wrapper.punica_cpu.PunicaWrapperCPU"
+    )
+
+
 _HIDDEN = 32
 _HEADS = 4
 _KV_HEADS = 2

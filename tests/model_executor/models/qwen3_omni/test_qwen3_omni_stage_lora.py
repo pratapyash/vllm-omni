@@ -41,6 +41,18 @@ from vllm_omni.model_executor.models.qwen3_omni.talker_voice_adapter import conv
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+
+@pytest.fixture(autouse=True)
+def _cpu_punica_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests run the LoRA layers on CPU tensors. On a CUDA machine vLLM
+    would pick its GPU punica kernels, which have no CPU implementation."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform, "get_punica_wrapper", lambda: "vllm.lora.punica_wrapper.punica_cpu.PunicaWrapperCPU"
+    )
+
+
 _HIDDEN = 32
 _HEADS = 4
 _KV_HEADS = 2
@@ -1046,3 +1058,11 @@ def test_router_adapter_reaches_the_moe_runner(lora_runner, talker_runner, tmp_p
     base = mlp.gate.base_layer(inputs)[0]
     torch.testing.assert_close(logits[0] - base[0], expected[0], rtol=1e-4, atol=1e-4)
     assert torch.equal(logits[1], base[1])
+
+
+def test_pairs_for_the_wrong_layer_count_are_rejected(tmp_path: Path) -> None:
+    source = _trained(tmp_path, layers=2)
+
+    with pytest.raises(ValueError, match="cover 2 layers, but the talker has 20"):
+        convert_talker_voice_adapter(source, tmp_path / "peft", num_layers=20)
+    assert (convert_talker_voice_adapter(source, tmp_path / "ok", num_layers=2) / "adapter_model.safetensors").exists()
