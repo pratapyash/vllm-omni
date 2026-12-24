@@ -20,6 +20,7 @@ import torch
 
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
+    talker_reply_is_empty,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -89,3 +90,43 @@ def test_empty_projection_result_survives_downstream_slicing():
         [_IM_START, _SYSTEM, 10, 11, _IM_START, _SYSTEM],
     )
     assert talker_embeds[0:4].shape[0] == 0
+
+
+# ----- A reply with nothing to speak --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ids", "meta", "empty"),
+    [
+        ({"prompt": [1, 2, 3], "all": [1, 2, 3]}, {}, True),
+        ({"prompt": torch.tensor([1, 2, 3]), "all": torch.tensor([1, 2, 3])}, {}, True),
+        ({"prompt": [1, 2, 3], "all": [1, 2, 3, 9]}, {}, False),
+        ({"prompt": [1, 2, 3], "all": [1, 2, 3]}, {"resumable": True}, False),
+        ({"prompt": [1, 2, 3]}, {}, False),
+        ({}, {}, False),
+    ],
+    ids=["header-only", "header-only-tensors", "one-reply-token", "resumable", "no-all", "no-ids"],
+)
+def test_talker_reply_is_empty(ids, meta, empty):
+    assert talker_reply_is_empty({"ids": ids, "meta": meta}) is empty
+
+
+def test_talker_prefill_marks_a_reply_with_nothing_to_speak():
+    model = _make_model()
+    model.talker = SimpleNamespace(num_code_groups=4)
+    model._module_device = lambda module: torch.device("cpu")
+    model._talker_no_speech_req_ids = set()
+    model.talker_preprocess_prefill = lambda ids, embeds, payload: (ids, embeds, {})
+    embeds = torch.zeros(9, _HIDDEN)
+    header_only = {"prompt": [1, 2, 3], "all": [1, 2, 3]}
+
+    model.talker_preprocess(torch.zeros(9, dtype=torch.long), embeds, req_id="r1", ids=header_only, _omni_is_prefill=1)
+    model.talker_preprocess(
+        torch.zeros(9, dtype=torch.long),
+        embeds,
+        req_id="r2",
+        ids={**header_only, "all": [1, 2, 3, 9]},
+        _omni_is_prefill=1,
+    )
+
+    assert model._talker_no_speech_req_ids == {"r1"}

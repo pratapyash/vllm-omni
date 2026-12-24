@@ -942,6 +942,9 @@ class DeployConfig:
     # The OpenAI server's chat-template defaults for this pipeline, under its
     # --default-chat-template-kwargs (for example enable_thinking false).
     default_chat_template_kwargs: dict[str, Any] | None = None
+    # The OpenAI server's response reasoning parser for this pipeline, used
+    # when the server runs without --reasoning-parser (for example qwen3).
+    default_reasoning_parser: str | None = None
     duplex_session: DuplexSessionRuntimeConfig = field(default_factory=DuplexSessionRuntimeConfig)
     speech_cache: SpeechCacheConfig = field(default_factory=SpeechCacheConfig)
     connectors: dict[str, Any] | None = None
@@ -1221,6 +1224,9 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
     default_chat_template_kwargs = raw_dict.get("default_chat_template_kwargs")
     if default_chat_template_kwargs is not None and not isinstance(default_chat_template_kwargs, dict):
         raise ValueError("default_chat_template_kwargs must be a mapping")
+    default_reasoning_parser = raw_dict.get("default_reasoning_parser")
+    if default_reasoning_parser is not None and not isinstance(default_reasoning_parser, str):
+        raise ValueError("default_reasoning_parser must be a string")
 
     # TODO (Alex): Clean this up, we should not have fallback values here
     kwargs: dict[str, Any] = {
@@ -1229,6 +1235,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "cuda_mps": raw_dict.get("cuda_mps", False),
         "strict_speaker": raw_dict.get("strict_speaker", False),
         "default_chat_template_kwargs": default_chat_template_kwargs,
+        "default_reasoning_parser": default_reasoning_parser,
         "async_chunk": raw_dict.get("async_chunk"),
         "session_mode": raw_dict.get("session_mode", "turn"),
         "model_runner": model_runner,

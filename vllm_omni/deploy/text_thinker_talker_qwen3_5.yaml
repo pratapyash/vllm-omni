@@ -31,6 +31,10 @@ pipeline: text_thinker_talker_qwen3_5
 # generate with text or token ids) chooses by its own render.
 default_chat_template_kwargs:
   enable_thinking: false
+# The OpenAI server's response parser when it runs without --reasoning-parser:
+# a turn that thinks returns its reasoning in reasoning_content, not content.
+# With thinking off the reply stays in content.
+default_reasoning_parser: qwen3
 model_runner: v2
 async_chunk: true
 trust_remote_code: true

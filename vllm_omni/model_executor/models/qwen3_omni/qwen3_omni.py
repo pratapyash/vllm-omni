@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
@@ -159,6 +159,31 @@ def _cpu_long(values: Any) -> torch.Tensor:
     info=Qwen3OmniMoeThinkerProcessingInfo,
     dummy_inputs=Qwen3OmniMoeThinkerDummyInputsBuilder,
 )
+def _id_count(ids: Any) -> int | None:
+    if isinstance(ids, torch.Tensor):
+        return int(ids.numel())
+    if isinstance(ids, (list, tuple)):
+        return len(ids)
+    return None
+
+
+def talker_reply_is_empty(payload: Mapping[str, Any]) -> bool:
+    """Whether a Talker prefill carries a reply with nothing to speak.
+
+    ids.prompt is the Thinker prompt and ids.all the prompt plus the spoken
+    reply tokens sent with it. Chunk 0 waits for a reply token unless there is
+    none to send: an empty reply, a reply that never leaves its thinking, a
+    tool-call-only turn, or a handoff failure. A resumable (duplex) segment
+    is left alone.
+    """
+    meta = payload.get("meta") or {}
+    if meta.get("resumable"):
+        return False
+    ids = payload.get("ids") or {}
+    prompt, full = _id_count(ids.get("prompt")), _id_count(ids.get("all"))
+    return prompt is not None and full is not None and prompt > 0 and full == prompt
+
+
 class Qwen3OmniMoeForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
@@ -492,7 +517,15 @@ class Qwen3OmniMoeForConditionalGeneration(
             # stream and, together with MRv2's murmur3 codebook-0 sampler, raises
             # Seed-TTS word error by about 0.4 percentage points.
             self.mtp_sample_uniforms = False
-            self.mrv2_custom_sampler = mrv2_talker_sampler
+            # Requests whose reply has nothing to speak (talker_reply_is_empty):
+            # the sampler ends each at its first step with the codec EOS.
+            self._talker_no_speech_req_ids: set[str] = set()
+            self.mrv2_custom_sampler = partial(
+                mrv2_talker_sampler,
+                no_speech=self._talker_no_speech_req_ids,
+                # A config without one forces nothing.
+                codec_eos_token_id=getattr(talker_config, "codec_eos_token_id", None),
+            )
             self.mtp_sample_steps = max(0, int(talker_config.code_predictor_config.num_code_groups) - 1)
             self.mtp_sample_vocab_size = self._codec_codebook_size
             self.talker_mtp_accepts_per_row_generators = True
@@ -1310,6 +1343,11 @@ class Qwen3OmniMoeForConditionalGeneration(
             if num_computed_tokens is not None and not request_resumable:
                 meta["num_processed_tokens"] = int(num_computed_tokens)
             input_ids, input_embeds, update_dict = self.talker_preprocess_prefill(input_ids, input_embeds, payload)
+            no_speech = getattr(self, "_talker_no_speech_req_ids", None)
+            if no_speech is not None and payload.get("req_id") is not None and talker_reply_is_empty(payload):
+                # Nothing to speak: the Talker sampler ends the request with the
+                # codec EOS at its first step, so no frame is decoded.
+                no_speech.add(payload["req_id"])
             code_predictor_codes = torch.zeros(
                 (input_embeds.shape[0], self.talker.num_code_groups),
                 device=self._module_device(self.talker),

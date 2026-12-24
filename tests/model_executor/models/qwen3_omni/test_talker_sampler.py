@@ -205,3 +205,54 @@ def test_target_sampler_dispatch_preserves_top_p_only_rows(has_topp_only_rows, s
         assert sampled[1] == 0
     else:
         original.assert_not_called()
+
+
+# ----- A reply with nothing to speak ends at its first Talker step ---------------
+
+_EOS = 7
+
+
+def _named_batch(req_ids: list[str], computed: list[int], scheduled: list[int], prefill: list[int]) -> SimpleNamespace:
+    batch = _batch(list(range(len(req_ids))), computed, scheduled, prefill)
+    batch.req_ids = list(req_ids)
+    return batch
+
+
+def _no_speech_sampler(no_speech: set[str]) -> Qwen3OmniTalkerSampler:
+    return Qwen3OmniTalkerSampler(_BaseSampler(), no_speech=no_speech, codec_eos_token_id=_EOS)
+
+
+def test_no_speech_request_samples_the_codec_eos_first():
+    no_speech = {"silent"}
+    sampler = _no_speech_sampler(no_speech)
+    logits = torch.zeros(2, _VOCAB)
+    logits[:, 3] = 5.0  # both rows would pick codec 3
+
+    sampled = sampler(logits, _named_batch(["speaks", "silent"], [9, 9], [1, 1], [9, 9]))
+
+    assert sampled.tolist() == [3, _EOS]
+    assert no_speech == set()
+
+
+def test_no_speech_flag_waits_for_the_last_prefill_chunk():
+    """An unfinished chunked prefill's token is dropped, so the flag stays for the real first step."""
+    no_speech = {"silent"}
+    sampler = _no_speech_sampler(no_speech)
+
+    sampler(torch.zeros(1, _VOCAB), _named_batch(["silent"], [0], [4], [9]))
+    assert no_speech == {"silent"}
+    sampled = sampler(torch.zeros(1, _VOCAB), _named_batch(["silent"], [4], [5], [9]))
+    assert sampled.tolist() == [_EOS]
+    assert no_speech == set()
+
+
+def test_rows_that_do_not_map_to_requests_are_left_alone():
+    no_speech = {"silent"}
+    sampler = _no_speech_sampler(no_speech)
+    logits = torch.zeros(3, _VOCAB)
+    logits[:, 3] = 5.0
+
+    sampled = sampler(logits, _named_batch(["silent", "x"], [9, 9], [1, 1], [9, 9]))
+
+    assert sampled.tolist() == [3, 3, 3]
+    assert no_speech == {"silent"}
