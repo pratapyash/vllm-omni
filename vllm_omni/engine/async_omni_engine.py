@@ -342,9 +342,13 @@ class AsyncOmniEngine(OmniEngineBase):
         stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> StageSubmissionMessage:
         """Build an add_request message after stage-0 preprocessing."""
-        if message_type != "streaming_update":
-            # An update's adapter is dropped by vLLM's StreamingUpdate; the stages
-            # keep the adapters routed at admission.
+        if message_type == "streaming_update":
+            # vLLM's StreamingUpdate carries no adapter: the stages keep the
+            # adapters routed at admission. Validating the unrouted one here would
+            # fail every update whose adapter is not for the entry stage (a
+            # talker voice adapter with LoRA off on stage 0).
+            lora_request, stage_lora_requests = None, None
+        else:
             lora_request, stage_lora_requests = self._route_lora_requests(
                 lora_request, stage_lora_requests, entry_stage_id, final_stage_id
             )

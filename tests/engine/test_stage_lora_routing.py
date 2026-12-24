@@ -447,7 +447,12 @@ def test_text_thinker_and_talker_stages_each_get_their_own_lora_config(
 
 
 def test_streaming_updates_are_not_routed(mocker: MockerFixture) -> None:
-    """An update's adapter is dropped by vLLM's StreamingUpdate; admission state decides the stages."""
+    """An update's adapter is dropped by vLLM's StreamingUpdate; admission state decides the stages.
+
+    The update must not send the unrouted adapter through stage 0's input
+    validation either: with LoRA off on stage 0, a talker adapter would fail
+    every update after the first chunk.
+    """
     engine = _engine(mocker)
     route = mocker.patch("vllm_omni.engine.async_omni_engine.route_stage_lora_requests")
 
@@ -461,5 +466,6 @@ def test_streaming_updates_are_not_routed(mocker: MockerFixture) -> None:
     )
 
     route.assert_not_called()
-    assert msg.lora_request is _THINKER_LORA
+    assert engine.input_processor.process_inputs.call_args.kwargs["lora_request"] is None
+    assert msg.lora_request is None
     assert msg.stage_lora_requests is None
