@@ -232,6 +232,8 @@ def test_speculative_tool_span_keeps_only_spoken_rows(consumed, first_chunk, pre
     if first_chunk:
         assert output is not None
         assert output.ids.all == PROMPT + preface[:1]
+        # A tool call with nothing before it leaves the Talker nothing to speak.
+        assert bool(output.meta.talker_no_speech) is (not preface)
         assert output.embed.prefill.shape[0] == len(PROMPT) + min(1, len(preface))
         assert output.embed.decode.shape[0] == max(0, len(preface) - 1)
         if preface:

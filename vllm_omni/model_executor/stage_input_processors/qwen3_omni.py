@@ -730,6 +730,8 @@ def thinker2talker_async_chunk(
                         finished=torch.tensor(is_finished, dtype=torch.bool),
                         decode_span=True,
                         committed_token_count=len(committed_ids),
+                        # A tool call with no speech before it: nothing to speak.
+                        talker_no_speech=True if not committed_ids else None,
                     ),
                     embed=EmbeddingsStruct(
                         prefill=torch.cat((saved_prefill, thinker_emb[:1].detach().cpu()), dim=0),

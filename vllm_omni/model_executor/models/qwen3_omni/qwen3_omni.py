@@ -154,36 +154,24 @@ def _cpu_long(values: Any) -> torch.Tensor:
     return torch.as_tensor(values, dtype=torch.long)
 
 
+def talker_reply_is_empty(payload: Mapping[str, Any]) -> bool:
+    """Whether a Talker prefill carries a reply with nothing to speak.
+
+    Only the stage-0 handoff knows, and it says so with meta.talker_no_speech
+    (an empty reply, one that never leaves its reasoning, a tool-call-only
+    turn, a handoff failure). The ids do not tell: a Qwen3-Omni chunk 0 can
+    carry ids.all == ids.prompt with the first spoken token in embed.prefill.
+    A resumable (duplex) segment is left alone.
+    """
+    meta = payload.get("meta") or {}
+    return bool(meta.get("talker_no_speech")) and not meta.get("resumable")
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3OmniMoeThinkerMultiModalProcessor,
     info=Qwen3OmniMoeThinkerProcessingInfo,
     dummy_inputs=Qwen3OmniMoeThinkerDummyInputsBuilder,
 )
-def _id_count(ids: Any) -> int | None:
-    if isinstance(ids, torch.Tensor):
-        return int(ids.numel())
-    if isinstance(ids, (list, tuple)):
-        return len(ids)
-    return None
-
-
-def talker_reply_is_empty(payload: Mapping[str, Any]) -> bool:
-    """Whether a Talker prefill carries a reply with nothing to speak.
-
-    ids.prompt is the Thinker prompt and ids.all the prompt plus the spoken
-    reply tokens sent with it. Chunk 0 waits for a reply token unless there is
-    none to send: an empty reply, a reply that never leaves its thinking, a
-    tool-call-only turn, or a handoff failure. A resumable (duplex) segment
-    is left alone.
-    """
-    meta = payload.get("meta") or {}
-    if meta.get("resumable"):
-        return False
-    ids = payload.get("ids") or {}
-    prompt, full = _id_count(ids.get("prompt")), _id_count(ids.get("all"))
-    return prompt is not None and full is not None and prompt > 0 and full == prompt
-
-
 class Qwen3OmniMoeForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
@@ -1344,10 +1332,16 @@ class Qwen3OmniMoeForConditionalGeneration(
                 meta["num_processed_tokens"] = int(num_computed_tokens)
             input_ids, input_embeds, update_dict = self.talker_preprocess_prefill(input_ids, input_embeds, payload)
             no_speech = getattr(self, "_talker_no_speech_req_ids", None)
-            if no_speech is not None and payload.get("req_id") is not None and talker_reply_is_empty(payload):
-                # Nothing to speak: the Talker sampler ends the request with the
-                # codec EOS at its first step, so no frame is decoded.
-                no_speech.add(payload["req_id"])
+            req_id = payload.get("req_id")
+            if no_speech is not None and req_id is not None:
+                if talker_reply_is_empty(payload):
+                    # Nothing to speak: the Talker sampler ends the request with
+                    # the codec EOS at its first step, so no frame is decoded.
+                    no_speech.add(req_id)
+                else:
+                    # A reused request id must not inherit a flag left by an
+                    # earlier request that never reached its first sample.
+                    no_speech.discard(req_id)
             code_predictor_codes = torch.zeros(
                 (input_embeds.shape[0], self.talker.num_code_groups),
                 device=self._module_device(self.talker),
