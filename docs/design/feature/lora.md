@@ -137,8 +137,8 @@ the full checkpoint may carry several stages' keys: each stage skips the
 others' (`lora_skip_prefixes`), so the same adapter can be sent to both
 stages. An adapter that names a not-served module of a stage's language model, or a
 talker projection or codec head, fails at load. Keys for the thinker's audio
-and vision towers and for the Qwen3-Omni code predictor (which standard
-all-linear targets also match) load and are not applied.
+and vision towers load and are not applied; keys for the Qwen3-Omni code
+predictor (which standard all-linear targets also match) are skipped at load.
 The thinker's `embed_tokens` adapter applies to the main forward only: the
 embeddings handed to the talker (sampled tokens, the tts BOS/EOS/PAD
 embeddings) and the speculative payload are base embeddings, because their
