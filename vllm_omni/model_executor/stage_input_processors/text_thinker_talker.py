@@ -346,8 +346,39 @@ def _gemma4_text_decoder(model: str, revision: str | None) -> TextDecoder:
     return decode, is_text_id
 
 
+QWEN3_5_THINK_OPEN = "<think>"
+QWEN3_5_THINK_CLOSE = "</think>"
+
+
+def _qwen3_5_text_decoder(model: str, revision: str | None) -> TextDecoder:
+    """Qwen3.5: the raw tokenizers decoder, any think span cut.
+
+    Every id from <|endoftext|> up is control (ChatML, tool and vision
+    markers). <think> and </think> are added tokens that are not special, so
+    they pass is_text_id for decode to cut the span; a prompt rendered with
+    thinking off closes the span itself and the reply holds none.
+    """
+    tokenizer = Tokenizer.from_file(_checkpoint_file(model, "tokenizer.json", revision))
+    first_control_id = tokenizer.token_to_id("<|endoftext|>")
+    if first_control_id is None:
+        raise ValueError(f"{model}: tokenizer has no <|endoftext|>")
+    open_id = tokenizer.token_to_id(QWEN3_5_THINK_OPEN)
+    close_id = tokenizer.token_to_id(QWEN3_5_THINK_CLOSE)
+    markers = {token_id for token_id in (open_id, close_id) if token_id is not None}
+
+    def decode(ids: list[int]) -> str:
+        visible = [i for i in without_channel_spans(ids, open_id, close_id) if i not in markers]
+        return tokenizer.decode(visible, skip_special_tokens=True)
+
+    def is_text_id(token_id: int) -> bool:
+        return 0 <= token_id < first_control_id or token_id in markers
+
+    return decode, is_text_id
+
+
 TEXT_DECODERS: dict[str, Callable[[str, str | None], TextDecoder]] = {
     "gemma4": _gemma4_text_decoder,
+    "qwen3_5": _qwen3_5_text_decoder,
     "qwen2_5_omni": _qwen2_5_omni_text_decoder,
     "voxtral": _voxtral_text_decoder,
 }
@@ -647,6 +678,16 @@ def gemma4_thinker2talker_async_chunk(
     return text_thinker2talker_async_chunk("gemma4", transfer_manager, request, is_finished)
 
 
+def qwen3_5_thinker2talker_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: Any,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Async-chunk processor: a text-only Qwen3.5 Thinker for the Qwen3-Omni Talker."""
+    return text_thinker2talker_async_chunk("qwen3_5", transfer_manager, request, is_finished)
+
+
 # The handoff reads the request's full output ids every step, and a step can
 # carry no payload (a text-only stage 0 emits none). The MRv2 native data
 # plane calls the processor on such steps, with the token history included
@@ -656,6 +697,7 @@ for _processor in (
     qwen2_5_omni_thinker2talker_async_chunk,
     voxtral_thinker2talker_async_chunk,
     gemma4_thinker2talker_async_chunk,
+    qwen3_5_thinker2talker_async_chunk,
 ):
     setattr(_processor, "_requires_full_token_history", True)
     _processor.requires_token_updates = True  # type: ignore[attr-defined]
@@ -666,3 +708,4 @@ del _processor
 qwen2_5_omni_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "qwen2_5_omni")
 voxtral_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "voxtral")
 gemma4_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "gemma4")
+qwen3_5_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "qwen3_5")
