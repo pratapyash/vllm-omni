@@ -53,9 +53,10 @@ stages:
     # Thinking is chosen per turn by the prompt (off by default, see
     # default_chat_template_kwargs above): enable_thinking false closes the
     # think span in the prompt; true opens one and the reply starts with the
-    # reasoning. The Talker speaks only the answer after </think> either way. The parser lets a request cap
-    # its reasoning with SamplingParams.thinking_token_budget (vLLM forces
-    # </think> at the budget); it changes nothing for a request without one.
+    # reasoning. The Talker speaks only the answer after </think> either way.
+    # The parser lets a request cap its reasoning with
+    # SamplingParams.thinking_token_budget (vLLM forces </think> at the
+    # budget); it changes nothing for a request without one.
     reasoning_parser: qwen3
     # Text in, text out: no item of any modality, so the vision tower is
     # never profiled or fed.
