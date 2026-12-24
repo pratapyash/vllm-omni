@@ -59,9 +59,15 @@ stages:
     # think span in the prompt; true opens one and the reply starts with the
     # reasoning. The Talker speaks only the answer after </think> either way.
     # The parser lets a request cap its reasoning with
-    # SamplingParams.thinking_token_budget (vLLM forces </think> at the
-    # budget); it changes nothing for a request without one.
+    # SamplingParams.thinking_token_budget; it changes nothing for a request
+    # without one. At the budget vLLM forces reasoning_end_str. A bare
+    # </think> lets Qwen3.5 carry on reasoning after it, which the Talker then
+    # speaks (seen at a 32-token budget); the transition sentence before it,
+    # Qwen's own budget wording, makes the model answer. It sits inside the
+    # think span, so it is not spoken.
     reasoning_parser: qwen3
+    reasoning_config:
+      reasoning_end_str: "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
     # Text in, text out: no item of any modality, so the vision tower is
     # never profiled or fed.
     limit_mm_per_prompt:

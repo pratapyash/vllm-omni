@@ -243,6 +243,9 @@ def test_qwen3_5_deploy_sets_the_qwen3_reasoning_parser_on_stage0_only(monkeypat
     )
     thinker, talker, code2wav = (config.stage_by_id(i) for i in range(3))
     assert thinker.reasoning_parser == "qwen3"
+    # The budget's forced end: a transition sentence, then the closing marker.
+    end = _stage_engine_args(thinker)["reasoning_config"].reasoning_end_str
+    assert end.startswith("\n\nConsidering the limited time") and end.endswith("</think>\n\n")
     assert talker.reasoning_parser is None and code2wav.reasoning_parser is None
     assert _stage_engine_args(thinker)["reasoning_parser"] == "qwen3"
     assert "reasoning_parser" not in _stage_engine_args(talker)
