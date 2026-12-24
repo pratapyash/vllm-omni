@@ -18,6 +18,11 @@
 #
 # Stages 1-2 and async_chunk_prewarm_prompt_len: as
 # text_thinker_talker_qwen2_5_omni.yaml.
+#
+# LoRA is off. To serve adapters per request, add enable_lora, max_lora_rank
+# and max_loras to stage 0 (Qwen3.5 adapters) and/or stage 1 (talker voice
+# adapters, rank 4); each stage's LoRA memory comes out of its own share.
+# Routing and limits: docs/design/feature/lora.md.
 pipeline: text_thinker_talker_qwen3_5
 model_runner: v2
 async_chunk: true
