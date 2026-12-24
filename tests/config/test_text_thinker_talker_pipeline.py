@@ -5,6 +5,7 @@
 import dataclasses
 import importlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -267,13 +268,19 @@ def test_stage_reasoning_config_reaches_the_engine_args_as_a_reasoning_config(mo
         "    reasoning_config:\n"
         f"      reasoning_end_str: {json.dumps(end)}\n"
     )
-    config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES[_key("qwen3_5")], deploy_config_path=str(deploy_path))
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[_key("qwen3_5")],
+        deploy_config_path=str(deploy_path),
+        cli_overrides={"model": "/models/thinker"},
+    )
 
     args = _stage_engine_args(config.stage_by_id(0))
 
     assert isinstance(args["reasoning_config"], ReasoningConfig)
     assert args["reasoning_config"].reasoning_end_str == end
-    engine_args = EngineArgs(reasoning_parser=args["reasoning_parser"], reasoning_config=args["reasoning_config"])
-    engine_args._set_default_reasoning_config_args()
+    # EngineArgs' own step, on a plain object: constructing EngineArgs resolves
+    # its default model from the hub.
+    engine_args = SimpleNamespace(reasoning_parser=args["reasoning_parser"], reasoning_config=args["reasoning_config"])
+    EngineArgs._set_default_reasoning_config_args(engine_args)
     assert engine_args.reasoning_config.reasoning_parser == "qwen3"
     assert "reasoning_config" not in _stage_engine_args(config.stage_by_id(1))
