@@ -898,6 +898,20 @@ async def _resolve_chat_template(engine_client: EngineClient, args: Namespace) -
     return resolved_chat_template
 
 
+def _resolve_default_chat_template_kwargs(engine_client: Any, args: Namespace) -> dict[str, Any]:
+    """Chat-template defaults: the deploy config's, under the CLI's.
+
+    The selected deploy YAML (engine_client.config_path, including the model's
+    default one) may set default_chat_template_kwargs, for example
+    enable_thinking false for a pipeline whose model thinks unless told not to.
+    --default-chat-template-kwargs overrides it key by key, and a request's own
+    chat_template_kwargs or reasoning_effort override both.
+    """
+    deploy_path = getattr(engine_client, "config_path", None)
+    deploy_defaults = load_deploy_config(deploy_path).default_chat_template_kwargs if deploy_path else None
+    return {**(deploy_defaults or {}), **resolve_default_chat_template_kwargs(args)}
+
+
 def _init_chat_services(
     engine_client: EngineClient,
     state: State,
@@ -915,7 +929,7 @@ def _init_chat_services(
         getattr(args, "fingerprint_mode", "full"),
         getattr(args, "fingerprint_value", None),
     )
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    default_chat_template_kwargs = _resolve_default_chat_template_kwargs(engine_client, args)
     # Pin CLI fields. getattr keeps test namespaces that predate these flags
     # on the same disabled defaults the upstream constructors use.
     trust_request_mm_kwargs = getattr(args, "trust_request_mm_kwargs", False)
@@ -1169,7 +1183,7 @@ async def omni_init_app_state(
     state.vllm_config = vllm_config
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    default_chat_template_kwargs = _resolve_default_chat_template_kwargs(engine_client, args)
     tool_strict_level = getattr(args, "tool_strict_level", None)
 
     chat_template_config = ChatTemplateConfig(

@@ -29,6 +29,7 @@ from vllm.config import LoadConfig as VllmLoadConfig
 from vllm.config import LoRAConfig as VllmLoRAConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
+from vllm.config import ReasoningConfig as VllmReasoningConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 from vllm.config import SpeculativeConfig as VllmSpeculativeConfig
 from vllm.config.utils import config
@@ -343,6 +344,9 @@ class _StageEngineValues:
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None
+    # LLM stages only (_LLM_REASONING_ENGINE_FIELDS).
+    reasoning_parser: str | None
+    reasoning_config: Mapping[str, Any] | VllmReasoningConfig | None
 
 
 @dataclass(frozen=True)
@@ -1499,6 +1503,11 @@ _LLM_SCHEDULER_ENGINE_FIELDS = _SCHEDULER_ENGINE_FIELDS | frozenset(_SCHEDULER_C
 _LLM_PARALLEL_CONFIG_ENGINE_FIELDS = frozenset(_PARALLEL_CONFIG_ENGINE_FIELD_MAP.values())
 # vLLM LoRA inputs are LLM-only; diffusion keeps its own LoRA fields.
 _LLM_LORA_ENGINE_FIELDS = _LORA_ENGINE_FIELDS | frozenset(_LORA_CONFIG_ENGINE_FIELD_MAP.values())
+# A stage's reasoning parser (and optional vLLM ReasoningConfig), which
+# per-request thinking_token_budget needs on the stage that thinks. Stage
+# scoped: the global --reasoning-parser stays the API server's response parser
+# (_NON_STAGE_ENGINE_CLI_FIELDS) and is not broadcast to stages.
+_LLM_REASONING_ENGINE_FIELDS = frozenset({"reasoning_parser", "reasoning_config"})
 _DIFFUSION_PARALLEL_CONFIG_ENGINE_FIELDS = frozenset(
     f.name for f in fields(OmniStageDiffusionParallelConfig)
 ) & frozenset(_ParallelConfigEngineOverrides.__annotations__)
@@ -1524,6 +1533,7 @@ _LLM_STAGE_ENGINE_FIELDS = (
     | _LLM_PARALLEL_CONFIG_ENGINE_FIELDS
     | _POOLING_ENGINE_FIELDS
     | _LLM_LORA_ENGINE_FIELDS
+    | _LLM_REASONING_ENGINE_FIELDS
     | {"parallel_config"}
 )
 _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS = (
@@ -1869,6 +1879,8 @@ def _stage_engine_values(
         # (engine logs show speculative_config=None).
         speculative_config=_copy_value(engine.get("speculative_config")),
         weight_transfer_config=_copy_value(engine.get("weight_transfer_config")),
+        reasoning_parser=_copy_value(engine.get("reasoning_parser")),
+        reasoning_config=_copy_value(engine.get("reasoning_config")),
     )
 
 
@@ -1942,6 +1954,10 @@ class BaseVllmOmniStageConfig:
     # attribute 'items'". Keep the Mapping shape and let vLLM do the conversion.
     speculative_config: Mapping[str, Any] | None = None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None = None
+    # LLM stages: the reasoning parser named by thinking_token_budget, and an
+    # optional ReasoningConfig (for example the text forced at the budget).
+    reasoning_parser: str | None = None
+    reasoning_config: Mapping[str, Any] | VllmReasoningConfig | None = None
     quantization_config: _QuantizationConfigType = None
 
     @property
@@ -2117,6 +2133,8 @@ def _build_common_stage_config_kwargs(
             "kernel_config": _copy_value(engine.kernel_config),
             "profiler_config": _copy_value(engine.profiler_config),
             "speculative_config": _copy_value(engine.speculative_config),
+            "reasoning_parser": engine.reasoning_parser,
+            "reasoning_config": _copy_value(engine.reasoning_config),
             "weight_transfer_config": _copy_value(
                 _first_defined(engine.weight_transfer_config, deploy.weight_transfer_config)
             ),

@@ -1691,6 +1691,10 @@ def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
         # engine: the Talker K-step block is read by the engine, not unpacked
         # structurally like the other stage configs.
         "speculative_config",
+        # An LLM stage's reasoning parser and ReasoningConfig, which
+        # thinking_token_budget needs on the stage that thinks.
+        "reasoning_parser",
+        "reasoning_config",
     }
     assert "diffusion_config" not in public_fields
     assert {f.name for f in fields(VllmOmniDiffusionStageConfig)} == public_fields | {"diffusion_config"}
