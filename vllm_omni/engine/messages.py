@@ -55,6 +55,8 @@ class StageSubmissionMessage(EngineQueueMessage, kw_only=True):
     yield_stage_id: int | None = None
     entry_stage_id: int = 0
     lora_request: LoRARequest | None = None
+    # LoRA requests for stages after the entry stage, by stage id.
+    stage_lora_requests: dict[int, LoRARequest] | None = None
     requested_replica_id: int | None = None
     cfg_companion_ids: dict[str, str] | None = None
 

@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import ShmObjectStoreSenderCache
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -42,6 +43,7 @@ from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorBase
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniInteractionPrompt, OmniSamplingParams, disable_watermarking
+from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests, stage_checkpoint_names
 from vllm_omni.tracing import capture_trace_headers
 from vllm_omni.utils.speakers import check_prompt_speakers, get_supported_speakers_from_hf_config
 from vllm_omni.worker.sampling_utils import validate_tts_local_seed
@@ -90,6 +92,40 @@ class AsyncOmniEngine(OmniEngineBase):
                 )
             self._strict_speakers = speakers
         return self._strict_speakers
+
+    def _stage_lora_info(self) -> list[StageLoRAInfo]:
+        """Each stage's model_stage and whether its engine has LoRA enabled."""
+        return [
+            StageLoRAInfo(
+                getattr(getattr(config, "model_config", None), "model_stage", None),
+                getattr(config, "lora_config", None) is not None,
+                stage_checkpoint_names(getattr(config, "model_config", None)),
+            )
+            for config in (getattr(self, "stage_vllm_configs", None) or ())
+        ]
+
+    def _route_lora_requests(
+        self,
+        lora_request: Any,
+        stage_lora_requests: Mapping[int, LoRARequest] | None,
+        entry_stage_id: int,
+        final_stage_id: int | None,
+    ) -> tuple[Any, dict[int, LoRARequest] | None]:
+        """Split a request's adapters by stage, before any stage runs.
+
+        Returns the entry stage's LoRA request and the later stages' requests
+        (vllm_omni.lora.stage_routing). A stage without LoRA would otherwise
+        accept the request and serve it with no adapter, so it is rejected here.
+        """
+        routes = route_stage_lora_requests(
+            lora_request,
+            stage_lora_requests,
+            stages=self._stage_lora_info(),
+            entry_stage_id=entry_stage_id,
+            final_stage_id=final_stage_id,
+        )
+        entry_lora_request = routes.pop(entry_stage_id, None)
+        return entry_lora_request, routes or None
 
     @staticmethod
     def _check_strict_speakers(prompt: Any, speakers: set[str]) -> None:
@@ -304,8 +340,19 @@ class AsyncOmniEngine(OmniEngineBase):
         yield_stage_id: int | None = None,
         entry_stage_id: int = 0,
         requested_replica_id: int | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> StageSubmissionMessage:
         """Build an add_request message after stage-0 preprocessing."""
+        if message_type == "streaming_update":
+            # vLLM's StreamingUpdate carries no adapter: the stages keep the
+            # adapters routed at admission. Validating the unrouted one here would
+            # fail every update whose adapter is not for the entry stage (a
+            # talker voice adapter with LoRA off on stage 0).
+            lora_request, stage_lora_requests = None, None
+        else:
+            lora_request, stage_lora_requests = self._route_lora_requests(
+                lora_request, stage_lora_requests, entry_stage_id, final_stage_id
+            )
         trace_headers = capture_trace_headers(trace_headers)
         request_timestamp = float(arrival_time) if arrival_time is not None else time.time()
         effective_sampling_params_list: list[OmniSamplingParams] = (
@@ -505,6 +552,7 @@ class AsyncOmniEngine(OmniEngineBase):
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,
             lora_request=lora_request,
+            stage_lora_requests=stage_lora_requests,
             requested_replica_id=requested_replica_id,
         )
 
@@ -628,6 +676,7 @@ class AsyncOmniEngine(OmniEngineBase):
         yield_stage_id: int | None = None,
         entry_stage_id: int = 0,
         requested_replica_id: int | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> None:
         """Process stage-0 input locally, then send to the Orchestrator.
 
@@ -654,6 +703,7 @@ class AsyncOmniEngine(OmniEngineBase):
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,
             requested_replica_id=requested_replica_id,
+            stage_lora_requests=stage_lora_requests,
             kv_hints=kv_hints,
         )
         try:
@@ -695,6 +745,7 @@ class AsyncOmniEngine(OmniEngineBase):
         yield_stage_id: int | None = None,
         entry_stage_id: int = 0,
         requested_replica_id: int | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> tuple[StageSubmissionMessage, list[AddCompanionRequestMessage]]:
         """Build the ADD message plus CFG companions without enqueueing."""
         # Client requests must never bring the server-reserved artifact-dirs
@@ -724,6 +775,7 @@ class AsyncOmniEngine(OmniEngineBase):
                 yield_stage_id=yield_stage_id,
                 entry_stage_id=entry_stage_id,
                 requested_replica_id=requested_replica_id,
+                stage_lora_requests=stage_lora_requests,
                 **({"kv_hints": kv_hints} if kv_hints is not None else {}),
             )
             # CFG companions are built before the parent is admitted, so the group
@@ -959,6 +1011,7 @@ class AsyncOmniEngine(OmniEngineBase):
         yield_stage_id: int | None = None,
         entry_stage_id: int = 0,
         requested_replica_id: int | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> None:
         """Async add_request API.
 
@@ -986,6 +1039,7 @@ class AsyncOmniEngine(OmniEngineBase):
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,
             requested_replica_id=requested_replica_id,
+            stage_lora_requests=stage_lora_requests,
             **({"kv_hints": kv_hints} if kv_hints is not None else {}),
         )
         outcome: dict[str, bool] = {"parent_enqueued": False}

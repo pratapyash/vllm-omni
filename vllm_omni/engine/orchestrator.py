@@ -34,6 +34,7 @@ from opentelemetry.trace import Tracer
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMClientError
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import LruKeyReplicatedSenderCache
 from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.outputs import CompletionOutput, RequestOutput
@@ -190,8 +191,13 @@ def build_engine_core_request_from_tokens(
     model_config: ModelConfig | None = None,
     resumable: bool = False,
     mm_features: list | None = None,
+    lora_request: LoRARequest | None = None,
 ) -> OmniEngineCoreRequest:
-    """Build an OmniEngineCoreRequest directly from an OmniTokensPrompt."""
+    """Build an OmniEngineCoreRequest directly from an OmniTokensPrompt.
+
+    lora_request is the stage's own LoRA request; without it, a lora_request
+    attribute on params is used.
+    """
     if arrival_time is None:
         arrival_time = _time.time()
 
@@ -241,7 +247,7 @@ def build_engine_core_request_from_tokens(
         sampling_params=sampling_params,
         pooling_params=pooling_params,
         arrival_time=arrival_time,
-        lora_request=getattr(params, "lora_request", None),
+        lora_request=lora_request if lora_request is not None else getattr(params, "lora_request", None),
         cache_salt=prompt.get("cache_salt"),
         data_parallel_rank=None,
         prompt_embeds=prompt_embeds,
@@ -395,6 +401,12 @@ class OrchestratorRequestState:
     pending_upstream_first_audio: tuple[int, OmniEngineCoreOutput] | None = None
     pending_first_audio_outputs: list[tuple[int, int, Any]] = field(default_factory=list)
     trace: RequestTrace | None = None
+    # LoRA requests for stages after the entry stage, by stage id. Fixed at
+    # admission: every request built for such a stage carries its entry.
+    stage_lora_requests: dict[int, Any] = field(default_factory=dict)
+
+    def stage_lora_request(self, stage_id: int) -> Any:
+        return self.stage_lora_requests.get(stage_id)
 
 
 @dataclass
@@ -2861,6 +2873,7 @@ class OrchestratorBase:
         payload_sender_info: PayloadSenderInfo | None = None,
         replica_id: int | None = None,
         validate_input_tokens: Callable[[int], None] | None = None,
+        lora_request: Any = None,
     ) -> EngineCoreRequest:
         next_pool = self.stage_pools[next_stage_id]
         if self._next_stage_input_is_tokens(next_input):
@@ -2871,6 +2884,7 @@ class OrchestratorBase:
                 model_config=next_pool.stage_vllm_config.model_config,
                 mm_features=mm_features,
                 resumable=resumable,
+                lora_request=lora_request,
             )
             request.external_req_id = request.request_id
             request.payload_sender_info = payload_sender_info
@@ -2901,6 +2915,7 @@ class OrchestratorBase:
             supported_tasks=supported_tasks,
             arrival_time=_time.time(),
             resumable=resumable,
+            lora_request=lora_request,
             **validation,
         )
         request = self._upgrade_processed_stage_request(request, next_input)
@@ -3349,6 +3364,7 @@ class OrchestratorBase:
                     model_config=next_pool.stage_vllm_config.model_config,
                     mm_features=req_state.mm_features,
                     resumable=next_stage_resumable,
+                    lora_request=req_state.stage_lora_request(next_logical),
                 )
                 request.external_req_id = request.request_id
                 decode_requests.append(request)
@@ -3484,6 +3500,7 @@ class OrchestratorBase:
                             src_stage_id, request_id=req_id, req_state=req_state
                         ),
                         replica_id=scoped_replica_id,
+                        lora_request=req_state.stage_lora_request(next_logical),
                     )
                 except (ValueError, VLLMClientError) as exc:
                     if not self._next_stage_input_is_tokens(next_input):
@@ -3832,6 +3849,7 @@ class OrchestratorBase:
                     params=params,
                     model_config=next_pool.stage_vllm_config.model_config,
                     resumable=downstream_resumable,
+                    lora_request=req_state.stage_lora_request(next_stage_id),
                 )
                 request.payload_sender_info = self._build_payload_sender_info(
                     next_stage_id - 1, request_id=request_id, req_state=req_state
@@ -4408,6 +4426,7 @@ class Orchestrator(OrchestratorBase):
             mm_features=getattr(prompt, "mm_features", None),
             request_artifact_dirs=set(msg.request_artifact_dirs or ()),
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
+            stage_lora_requests=dict(msg.stage_lora_requests or {}),
         )
         self.request_states[request_id] = req_state
         self._maybe_attach_native_kv_transfer_params(req_state, prompt)

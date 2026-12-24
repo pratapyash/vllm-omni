@@ -600,7 +600,11 @@ The equivalent CLI and Python forms are
   pipelines. Multi-stage pipelines reject global vLLM LoRA options and must use
   stage-scoped keys, including in the stage-based / `--headless` CLI, where each
   process resolves the whole pipeline.
-- `AsyncOmni.generate(..., lora_request=...)` applies the adapter on stage 0.
+- `AsyncOmni.generate(..., lora_request=...)` applies the adapter on every stage it has
+  weights for (`thinker.*` keys the thinker, `talker.*` keys the talker), or on the entry
+  stage when its weights carry no stage prefix; `stage_lora_requests={stage_id: LoRARequest}`
+  names a stage's adapter explicitly. Each of those stages must set `enable_lora: true`. See
+  [LoRA](../design/feature/lora.md#request-level-adapters).
 - Diffusion stages reject `enable_lora` and configure LoRA through `lora_path`,
   `lora_scale`, and `lora_backend` instead; see [Diffusion LoRA](../user_guide/diffusion/lora.md).
 - `max_cpu_loras` sizes the CPU LoRA cache of whichever stage type receives it.

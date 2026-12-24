@@ -2136,9 +2136,8 @@ class StagePool:
         ``sleep``, ``wake_up``) propagate worker exceptions. Capability probes
         and other RPCs still return ``{"supported": False, "error": ...}``.
         Typed-argument helpers (``add_lora``) use their client helper and report
-        a plain ``bool`` like the diffusion subprocess path. They never return an
-        error dict: ``AsyncOmni._coerce_stage_bool`` reduces a non-empty dict to
-        ``True``, so a failed load would otherwise be reported as success.
+        a plain ``bool`` like the diffusion subprocess path, and every failure
+        is ``False``.
         """
         args = tuple(args or ())
         kwargs = dict(kwargs or {})
@@ -2172,9 +2171,7 @@ class StagePool:
                 # into a list on the generic path and the worker then raises
                 # ``'list' object has no attribute 'lora_int_id'``.
                 # These helpers report a plain bool like the diffusion path, so
-                # every failure returns False: an error dict would be reduced to
-                # True by ``AsyncOmni._coerce_stage_bool`` and report a load
-                # that never happened.
+                # every failure returns False.
                 client_method = getattr(client, f"{method}_async", None)
                 if not callable(client_method):
                     logger.warning(
