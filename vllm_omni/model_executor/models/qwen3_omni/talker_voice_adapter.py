@@ -64,12 +64,21 @@ def _check_layer(layer: int, pairs: list[tuple[torch.Tensor, torch.Tensor]], ran
         )
 
 
-def convert_talker_voice_adapter(source: str | Path, destination: str | Path, *, base_model: str = BASE_MODEL) -> Path:
+def convert_talker_voice_adapter(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    base_model: str = BASE_MODEL,
+    num_layers: int | None = None,
+) -> Path:
     """Write the attention LoRA of a trained Talker voice as a PEFT adapter.
 
     source is a voice checkpoint folder (holding adapter/adapters.pt) or the
     adapters.pt file. The speaker rows are not converted: see the module
-    docstring. Returns the destination folder. Shapes are checked per layer,
+    docstring. Returns the destination folder. num_layers, when given, is the
+    talker's layer count: pairs for more layers would load as keys no layer
+    has and never apply, and fewer would leave layers unadapted, both
+    silently. Shapes are checked per layer,
     but k and v have the same shape, so their order is taken on trust (it
     was checked against merged checkpoints of the trainer's output).
     """
@@ -79,6 +88,10 @@ def convert_talker_voice_adapter(source: str | Path, destination: str | Path, *,
         raise ValueError("the voice adapter has no attention LoRA; a row-only voice needs only its speaker row")
     if len(pairs) % len(PROJECTIONS):
         raise ValueError(f"{len(pairs)} LoRA pairs is not a multiple of 4 (q, k, v, o per layer)")
+    if num_layers is not None and len(pairs) // len(PROJECTIONS) != num_layers:
+        raise ValueError(
+            f"{len(pairs)} LoRA pairs cover {len(pairs) // len(PROJECTIONS)} layers, but the talker has {num_layers}"
+        )
     rank, alpha = int(saved["lora_rank"]), float(saved["lora_alpha"])
     first_rank = pairs[0][0].shape[0]
     if first_rank != rank:
