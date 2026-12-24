@@ -1155,6 +1155,27 @@ def test_publish_sampled_embeddings_for_rows_whose_sample_is_kept(monkeypatch) -
     assert state.publish_sampled_embeddings(batch, torch.tensor([[11, 1], [12, 1], [13, 1], [14, 1]])) is None
 
 
+def test_publish_sampled_embeddings_leave_out_lora(monkeypatch) -> None:
+    """The published rows are one per request, not the forward batch's token rows."""
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    state = _make_state()
+    state.model.publishes_sampled_embeddings = True
+    state.model.embed_input_ids = lambda ids: torch.full((ids.shape[0], 3), -1.0)
+    # A model class that defines the method (a MagicMock instance attribute would not).
+    type(state.model).embed_input_ids_without_lora = lambda self, ids: ids.to(torch.float32).reshape(-1, 1).repeat(1, 3)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_scheduled_tokens=[1],
+        num_computed_prefill_tokens_np=np.array([9], dtype=np.int32),
+        prefill_len_np=np.array([9], dtype=np.int32),
+        is_prefilling_np=np.array([False]),
+    )
+
+    extra, _done = state.publish_sampled_embeddings(batch, torch.tensor([[12]]))
+
+    assert extra["embed"]["sampled"][0].tolist() == [[12.0] * 3]
+
+
 def test_publish_sampled_embeddings_is_opt_in() -> None:
     state = _make_state()
     state.model.publishes_sampled_embeddings = False

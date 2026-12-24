@@ -7,7 +7,7 @@ import glob
 import os
 from collections.abc import Iterable
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -76,6 +76,14 @@ THINKER_LORA_WEIGHTS_MAPPER = WeightsMapper(
         "thinker.model.": "thinker.language_model.model.",
     }
 )
+# Adapter keys on the talker stage: the talker's decoder lives under
+# talker.language_model. thinker_to_talker_proj and the codec head keep names
+# no wrapped module has, so an adapter on them fails at load.
+TALKER_LORA_WEIGHTS_MAPPER = WeightsMapper(
+    orig_to_new_prefix={
+        "talker.model.": "talker.language_model.model.",
+    }
+)
 
 
 logger = init_logger(__name__)
@@ -103,13 +111,13 @@ def resolve_speaker(requested: object) -> str:
 class Qwen2_5OmniForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, Qwen2_5OmniConditionalGenerationMixin, CustomProcessMixin
 ):
-    # LoRA is served on the thinker stage only. vLLM checks LoRA support
+    # LoRA is served on the thinker and talker stages. vLLM checks LoRA support
     # twice: on the class, when a stage's LoRA config is validated against the
     # architecture, and on the built model, against the runtime SupportsLoRA
     # protocol, before any layer is wrapped. These class attributes pass the
-    # first check; only a thinker-stage instance gets the remaining protocol
-    # members (_init_thinker_lora), so a talker or code2wav instance never
-    # passes the second. The class does not inherit SupportsLoRA because a
+    # first check; only a thinker- or talker-stage instance gets the remaining
+    # protocol members (_init_stage_lora), so a code2wav instance never passes
+    # the second. The class does not inherit SupportsLoRA because a
     # nominal subclass passes the instance check on every stage.
     supports_lora: ClassVar[Literal[True]] = True
     embedding_modules: ClassVar[dict[str, str]] = {}
@@ -145,10 +153,10 @@ class Qwen2_5OmniForConditionalGeneration(
         # else-branch below, so an unset stage would otherwise build no submodule
         # at all and fail later at self.thinker.
         self.model_stage = getattr(vllm_config.model_config, "model_stage", None) or "thinker"
-        if getattr(vllm_config, "lora_config", None) is not None and self.model_stage != "thinker":
+        if getattr(vllm_config, "lora_config", None) is not None and self.model_stage not in ("thinker", "talker"):
             raise ValueError(
-                f"Qwen2.5-Omni serves LoRA on the thinker stage only, but the {self.model_stage} stage "
-                "has a LoRA config. Set the LoRA arguments on the thinker stage's deploy entry only."
+                f"Qwen2.5-Omni serves LoRA on the thinker and talker stages, but the {self.model_stage} stage "
+                "has a LoRA config. Set the LoRA arguments on the thinker or talker stage's deploy entry only."
             )
         # AR forwards return tensors; only Code2Wav returns OmniOutput.
         self.mrv2_forward_returns_tensor = self.model_stage in ("thinker", "talker")
@@ -164,7 +172,11 @@ class Qwen2_5OmniForConditionalGeneration(
             self.model = self.thinker
             self.talker = None
             self.token2wav = None
-            self._init_thinker_lora(thinker_config)
+            self._init_stage_lora(
+                config=thinker_config,
+                mapper=THINKER_LORA_WEIGHTS_MAPPER,
+                skip_prefixes=["talker.", "token2wav."],
+            )
 
         elif self.model_stage == "talker":
             multimodal_config.skip_mm_profiling = True
@@ -197,6 +209,11 @@ class Qwen2_5OmniForConditionalGeneration(
                 self.thinker_config.text_config.hidden_size,
             )
             self._init_special_tokens_embeddings()
+            self._init_stage_lora(
+                config=talker_config,
+                mapper=TALKER_LORA_WEIGHTS_MAPPER,
+                skip_prefixes=["thinker.", "token2wav."],
+            )
 
         elif self.model_stage == "code2wav":
             multimodal_config.skip_mm_profiling = True
@@ -238,33 +255,40 @@ class Qwen2_5OmniForConditionalGeneration(
             return self.model.get_language_model()
         return self.model
 
-    # -------------------- LoRA (thinker stage) --------------------
-    def _init_thinker_lora(self, thinker_config: Qwen2_5OmniThinkerConfig) -> None:
-        """Give a thinker-stage instance the rest of vLLM's SupportsLoRA protocol.
+    # -------------------- LoRA (thinker and talker stages) --------------------
+    def _init_stage_lora(self, *, config: Any, mapper: WeightsMapper, skip_prefixes: list[str]) -> None:
+        """Give a thinker- or talker-stage instance the rest of vLLM's SupportsLoRA protocol.
 
-        Instance attributes, so that only the thinker stage passes vLLM's
-        runtime supports_lora() check (see the class attributes).
+        Instance attributes, so that only those stages pass vLLM's runtime
+        supports_lora() check (see the class attributes). LoRA applies to the
+        stage's language model only (get_mm_mapping): on the talker,
+        thinker_to_talker_proj, the token embeddings (also used by the talker
+        preprocess) and the codec head stay unwrapped.
         """
         self.is_3d_moe_weight = False
         self.is_non_gated_moe = False
-        self.lora_skip_prefixes: list[str] = []
+        # An adapter trained on the full checkpoint carries every stage's
+        # keys; each stage loads its own.
+        self.lora_skip_prefixes = skip_prefixes
         # Set by vLLM's LoRA manager when it wraps this model.
         self.lora_manager = None
         # The LoRA manager passes model.config to every layer it wraps.
-        self.config = thinker_config
+        self.config = config
         # Read by the LoRA manager when it loads an adapter. Not a class
         # attribute: vLLM applies a class-level mapper to the quantization
         # config of every stage at load time, and this model's load_weights
         # does its own prefix routing.
-        self.hf_to_vllm_mapper = THINKER_LORA_WEIGHTS_MAPPER
+        self.hf_to_vllm_mapper = mapper
 
     def get_mm_mapping(self) -> MultiModelKeys:
-        """Module prefixes of the thinker stage, for LoRA.
+        """Module prefixes of this stage, for LoRA.
 
-        Adapters apply to the language model only: this model does not
-        declare tower/connector LoRA support, so vLLM leaves the audio and
-        vision towers and the connector unwrapped.
+        Adapters apply to the stage's language model only: this model does
+        not declare tower/connector LoRA support, so vLLM leaves the thinker's
+        audio and vision towers and the connector unwrapped.
         """
+        if self.model_stage == "talker":
+            return MultiModelKeys.from_string_field(language_model="talker.language_model")
         return MultiModelKeys.from_string_field(
             language_model="thinker.language_model",
             connector="thinker.visual.merger.",

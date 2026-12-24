@@ -991,7 +991,14 @@ class OmniModelState(DefaultModelState):
         sampled: list[torch.Tensor] = [torch.empty(0)] * num_reqs
         if rows:
             first = sampled_token_ids.reshape(num_reqs, -1)[:, 0].index_select(0, index_to_device(rows, device))
-            embeds = self.model.embed_input_ids(first.long())
+            # One row per request, not the forward batch's token rows: a model
+            # serving embedding LoRA embeds these without its adapters.
+            # Looked up on the class: only a model that defines the method has it.
+            if getattr(type(self.model), "embed_input_ids_without_lora", None) is not None:
+                embed = self.model.embed_input_ids_without_lora
+            else:
+                embed = self.model.embed_input_ids
+            embeds = embed(first.long())
             for k, row in enumerate(rows):
                 sampled[row] = embeds[k : k + 1]
         done = torch.cuda.Event()

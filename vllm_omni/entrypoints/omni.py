@@ -6,11 +6,12 @@ from __future__ import annotations
 import copy
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from tqdm.auto import tqdm
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine.exceptions import EngineDeadError
 
@@ -64,6 +65,8 @@ class Omni(OmniBase):
         *,
         py_generator: Literal[True],
         use_tqdm: bool | Callable[..., tqdm] = True,
+        lora_request: LoRARequest | Sequence[LoRARequest | None] | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> Generator[OmniRequestOutput, None, None]: ...
 
     @overload
@@ -74,6 +77,8 @@ class Omni(OmniBase):
         *,
         py_generator: Literal[False] = False,
         use_tqdm: bool | Callable[..., tqdm] = True,
+        lora_request: LoRARequest | Sequence[LoRARequest | None] | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> list[OmniRequestOutput]: ...
 
     def generate(
@@ -83,7 +88,16 @@ class Omni(OmniBase):
         *,
         py_generator: bool = False,
         use_tqdm: bool | Callable[..., tqdm] = True,
+        lora_request: LoRARequest | Sequence[LoRARequest | None] | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> Generator[OmniRequestOutput, None, None] | list[OmniRequestOutput]:
+        """Generate for one prompt or a list.
+
+        lora_request is one adapter for every prompt or one per prompt, as with
+        vLLM's LLM.generate; each reaches the stages it has weights for.
+        stage_lora_requests names adapters by stage id for every prompt and
+        overrides the routed one (see vllm_omni.lora.stage_routing).
+        """
         # Expand sampling params for PD disaggregation (user may provide N-1 params)
         if (
             sampling_params_list is not None
@@ -93,9 +107,10 @@ class Omni(OmniBase):
             sampling_params_list = self._maybe_expand_sampling_params(list(sampling_params_list))
         sampling_params_list = self.resolve_sampling_params_list(sampling_params_list)
         try:
+            lora_kwargs = {"lora_request": lora_request, "stage_lora_requests": stage_lora_requests}
             if py_generator:
-                return self._run_generation_with_generator(prompts, sampling_params_list, use_tqdm)
-            return list(self._run_generation(prompts, sampling_params_list, use_tqdm))
+                return self._run_generation_with_generator(prompts, sampling_params_list, use_tqdm, **lora_kwargs)
+            return list(self._run_generation(prompts, sampling_params_list, use_tqdm, **lora_kwargs))
         except EngineDeadError as e:
             # Fatal: a stage or the orchestrator is gone, so the engine cannot
             # serve anything else. Release the processes now.
@@ -115,11 +130,15 @@ class Omni(OmniBase):
         prompts: OmniPromptType | Sequence[OmniPromptType],
         sampling_params_list: Sequence[OmniSamplingParams],
         use_tqdm: bool | Callable[..., tqdm] = True,
+        lora_request: LoRARequest | Sequence[LoRARequest | None] | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> Generator[OmniRequestOutput, None, None]:
         yield from self._run_generation(
             prompts,
             sampling_params_list,
             use_tqdm,
+            lora_request=lora_request,
+            stage_lora_requests=stage_lora_requests,
         )
 
     def _run_generation(
@@ -127,6 +146,8 @@ class Omni(OmniBase):
         prompts: OmniPromptType | Sequence[OmniPromptType],
         sampling_params_list: Sequence[OmniSamplingParams],
         use_tqdm: bool | Callable[..., tqdm] = True,
+        lora_request: LoRARequest | Sequence[LoRARequest | None] | None = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
     ) -> Generator[OmniRequestOutput, None, None]:
         active_reqs: set[str] = set()
         try:
@@ -140,12 +161,22 @@ class Omni(OmniBase):
             if not request_prompts:
                 return
 
+            if isinstance(lora_request, Sequence):
+                if len(lora_request) != len(request_prompts):
+                    raise ValueError(
+                        f"Got {len(lora_request)} lora_request entries for {len(request_prompts)} prompts; "
+                        "pass one lora_request per prompt, or a single one for all"
+                    )
+                prompt_lora_requests = list(lora_request)
+            else:
+                prompt_lora_requests = [lora_request] * len(request_prompts)
+
             request_ids = [f"{i}_{uuid.uuid4()}" for i in range(len(request_prompts))]
             req_start_ts: dict[str, float] = {}
             wall_start_ts = time.time()
             req_final_stage_ids: dict[str, int] = {}
 
-            for req_id, prompt in zip(request_ids, request_prompts):
+            for req_id, prompt, prompt_lora_request in zip(request_ids, request_prompts, prompt_lora_requests):
                 prompt_modalities = prompt.get("modalities", None) if isinstance(prompt, dict) else None
                 final_stage_id = self._compute_final_stage_id(prompt_modalities)
                 final_output_stage_ids = self._compute_final_output_stage_ids(prompt_modalities) or [final_stage_id]
@@ -175,6 +206,8 @@ class Omni(OmniBase):
                     sampling_params_list=req_sp_list,
                     final_stage_id=final_stage_id,
                     final_output_stage_ids=final_output_stage_ids,
+                    lora_request=prompt_lora_request,
+                    stage_lora_requests=stage_lora_requests,
                 )
                 submit_ts = time.time()
                 req_state.metrics.stage_first_ts[0] = submit_ts

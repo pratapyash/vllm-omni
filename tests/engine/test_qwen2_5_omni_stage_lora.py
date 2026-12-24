@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage-0 LoRA on the Qwen2.5-Omni pipeline: configuration and request routing.
 
-LoRA is enabled on the thinker stage's deploy entry only, and per-request
-LoRA reaches only the entry stage: the talker and code2wav stages get neither
-LoRA engine arguments nor a lora_request.
+LoRA is enabled on the thinker stage's deploy entry only, and the top-level
+lora_request reaches only the entry stage: without stage_lora_requests
+(test_stage_lora_routing.py) the talker and code2wav stages get neither LoRA
+engine arguments nor a lora_request.
 """
 
 import asyncio
@@ -112,4 +113,4 @@ def test_downstream_stage_requests_carry_no_lora_request(next_input: dict, proce
     assert bool(captured) is processed
     if processed:
         assert captured["stage_id"] == 1
-        assert "lora_request" not in captured
+        assert captured.get("lora_request") is None

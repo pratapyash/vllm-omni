@@ -698,6 +698,60 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             )
         self.finish_requests(present_ids, RequestStatus.FINISHED_ERROR)
 
+    def _parked_running_requests(self) -> list[Request]:
+        """Running requests the omni input gates hold outside self.running this step."""
+        parked: list[Request] = []
+        adapter = getattr(self, "chunk_transfer_adapter", None)
+        if adapter is not None:
+            parked.extend(getattr(adapter, "waiting_for_chunk_running_requests", ()) or ())
+        coordinator = getattr(self, "input_coordinator", None)
+        if coordinator is not None:
+            parked.extend(getattr(coordinator, "_waiting_for_chunk_running", ()) or ())
+        return parked
+
+    def _hold_waiting_beyond_lora_slots(self) -> list[Request]:
+        """Take out of the waiting queues the requests whose LoRA has no free slot.
+
+        vLLM admits waiting requests against the LoRAs of self.running only.
+        Requests parked by the omni input gates (a talker waiting for its next
+        chunk) are out of self.running during super().schedule() but return
+        to it afterwards with their LoRAs, so their LoRAs count too. Of the
+        slots left, waiting requests take new LoRAs in queue order; the rest
+        wait for a later step (_restore_lora_held_waiting puts them back).
+        """
+        lora_config = getattr(self, "lora_config", None)
+        parked = self._parked_running_requests() if lora_config else []
+        if not parked:
+            return []
+
+        def lora_id(request: Request) -> int:
+            lora_request = getattr(request, "lora_request", None)
+            return lora_request.lora_int_id if lora_request is not None else 0
+
+        active = {lora_id(request) for request in (*self.running, *parked)} - {0}
+        free_slots = lora_config.max_loras - len(active)
+        admitted: set[int] = set()
+        held: list[Request] = []
+        queue = _OmniWaitingQueue(self)
+        # Every waiting request, blocked ones included (grammar, remote-KV and
+        # streaming-update waits): upstream may unblock and admit one in this
+        # same step, checking its LoRA against self.running only.
+        for request in [*self.kv_holding_waiting, *self.waiting]:
+            request_lora = lora_id(request)
+            if request_lora <= 0 or request_lora in active or request_lora in admitted:
+                continue
+            if len(admitted) < free_slots:
+                admitted.add(request_lora)
+            else:
+                held.append(request)
+        for request in held:
+            queue.remove_request(request)
+        return held
+
+    def _restore_lora_held_waiting(self, held: list[Request]) -> None:
+        if held:
+            _OmniWaitingQueue(self).prepend_requests(held)
+
     def _restore_omni_wait_queues(self) -> None:
         """Restore requests temporarily parked by Omni input gates."""
         if self.chunk_transfer_adapter:

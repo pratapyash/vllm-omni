@@ -41,6 +41,7 @@ from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
+from vllm_omni.lora.stage_routing import StageLoRAInfo, route_stage_lora_requests, stage_checkpoint_names
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -155,6 +156,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         *,
         prompt_text: str | None = None,
         lora_request: Any = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
         sampling_params_list: Sequence[OmniSamplingParams] | None = None,
         output_modalities: list[str] | None = None,
@@ -198,6 +200,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             entry_stage_id: Stage the request is submitted to; > 0 bypasses
                 stage 0 and leaves the prompt raw for that stage. Streaming
                 prompts always enter at stage 0.
+            lora_request: LoRA adapter, applied on every stage it has
+                weights for (thinker.* keys the thinker, talker.* keys the
+                talker), or on the entry stage when its weights carry no stage
+                prefix (see vllm_omni.lora.stage_routing).
+            stage_lora_requests: LoRA adapters by stage id (for example
+                {1: talker_adapter}), overriding the routed one for that
+                stage. Each named stage must have LoRA enabled; a downstream
+                stage's adapter is fixed for the life of the request.
             watermarking: Whether configured watermarking applies to this request
                 (None means enabled); False disables it on every stage.
 
@@ -336,6 +346,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     final_output_stage_ids=final_output_stage_ids,
                     arrival_time=wall_start_ts,
                     lora_request=lora_request,
+                    stage_lora_requests=stage_lora_requests,
                     trace_headers=trace_headers,
                     first_chunk_submitted=first_chunk_submitted,
                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
@@ -352,6 +363,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         final_output_stage_ids=final_output_stage_ids,
                         arrival_time=wall_start_ts,
                         lora_request=lora_request,
+                        stage_lora_requests=stage_lora_requests,
                         trace_headers=trace_headers,
                         entry_stage_id=entry_stage_id,
                         **({"kv_hints": kv_hints} if kv_hints is not None else {}),
@@ -550,6 +562,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         final_output_stage_ids: Sequence[int],
         arrival_time: float,
         lora_request: Any = None,
+        stage_lora_requests: Mapping[int, LoRARequest] | None = None,
         trace_headers: Mapping[str, str] | None = None,
         first_chunk_submitted: asyncio.Future[None] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
@@ -633,6 +646,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                 final_output_stage_ids=final_output_stage_ids,
                                 arrival_time=arrival_time,
                                 lora_request=lora_request,
+                                stage_lora_requests=stage_lora_requests,
                                 trace_headers=trace_headers,
                                 resumable=True,
                                 **({"kv_hints": kv_hints} if kv_hints is not None else {}),
@@ -696,6 +710,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                     final_output_stage_ids=final_output_stage_ids,
                                     arrival_time=arrival_time,
                                     lora_request=lora_request,
+                                    stage_lora_requests=stage_lora_requests,
                                     trace_headers=trace_headers,
                                     resumable=False,
                                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
@@ -911,10 +926,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Reduce a stage RPC result to a boolean.
 
         Some stage RPCs may return worker-level lists like ``[True]``;
-        diffusion wrappers usually return a plain bool.
+        diffusion wrappers usually return a plain bool. A failed generic RPC
+        comes back as ``{"supported": False, "error": ...}``, which is a failure,
+        not a non-empty (truthy) dict.
         """
         if isinstance(result, list):
-            return all(bool(item) for item in result)
+            return all(AsyncOmni._coerce_stage_bool(item) for item in result)
+        if isinstance(result, dict):
+            return not (result.get("error") or result.get("todo") or result.get("supported") is False) and bool(result)
         return bool(result)
 
     async def abort(self, request_id: str | Iterable[str], *, timeout: float | None = None) -> None:
@@ -1653,46 +1672,122 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Do not report a checkpoint lifecycle state that Omni does not own."""
         raise NotImplementedError("AsyncOmni does not support process checkpointing.")
 
-    async def add_lora(self, lora_request: LoRARequest) -> bool:
-        """Load a new LoRA adapter into all stages.
+    def _lora_stages(self) -> tuple[list[StageLoRAInfo], list[bool]]:
+        """Per stage: its LoRA routing info, and whether it is an LLM stage."""
+        configs = list(getattr(self.engine, "stage_vllm_configs", None) or ())
+        metadata = list(getattr(self.engine, "stage_metadata", None) or ())
+        info = [
+            StageLoRAInfo(
+                getattr(getattr(config, "model_config", None), "model_stage", None),
+                getattr(config, "lora_config", None) is not None,
+                stage_checkpoint_names(getattr(config, "model_config", None)),
+            )
+            for config in configs
+        ]
+        is_llm = [getattr(meta, "stage_type", "llm") == "llm" for meta in metadata]
+        is_llm += [True] * (len(info) - len(is_llm))
+        return info, is_llm
 
-        Returns True only if all concretely-implemented stages report success.
+    def _lora_admin_stage_ids(self, stage_id: int | None) -> list[int]:
+        """The named stage, or every stage that serves LoRA.
+
+        An LLM stage serves LoRA when its engine has LoRA enabled; other stages
+        (diffusion) handle LoRA on their own and are always included.
         """
-        results = await self.collective_rpc(method="add_lora", args=(lora_request,))
-        concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
-        return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
+        info, is_llm = self._lora_stages()
+        if stage_id is not None:
+            if not isinstance(stage_id, int) or isinstance(stage_id, bool) or not 0 <= stage_id < len(info):
+                raise ValueError(f"no stage {stage_id}; stages are 0..{len(info) - 1}")
+            if is_llm[stage_id] and not info[stage_id].lora_enabled:
+                raise ValueError(f"stage {stage_id} does not have LoRA enabled")
+            return [stage_id]
+        return [i for i, stage in enumerate(info) if stage.lora_enabled or not is_llm[i]]
 
-    async def remove_lora(self, adapter_id: int) -> bool:
-        """Remove a LoRA adapter from all stages.
+    async def _stage_lora_rpc(self, method: str, stage_ids: list[int], args: tuple[Any, ...] = ()) -> dict[int, Any]:
+        """One control RPC per stage; stages without a concrete result are left out."""
+        results: dict[int, Any] = {}
+        for stage_id in stage_ids:
+            replies = await self.collective_rpc(method=method, args=args, stage_ids=[stage_id])
+            concrete = [r for r in replies if not (isinstance(r, dict) and r.get("todo"))]
+            if concrete:
+                results[stage_id] = concrete
+        return results
 
-        TODO(AsyncOmni): add richer per-stage error reporting to the public API.
+    async def add_lora(self, lora_request: LoRARequest, stage_id: int | None = None) -> bool:
+        """Load a LoRA adapter ahead of its first request.
+
+        Without stage_id it goes where a request would route it
+        (vllm_omni.lora.stage_routing): every LLM stage it has weights for, or
+        the entry stage when it has no stage-prefixed weights; non-LLM stages
+        always receive it. Returns True only if every addressed stage reports
+        success.
         """
-        results = await self.collective_rpc(method="remove_lora", args=(adapter_id,))
-        concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
-        return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
+        if stage_id is not None:
+            stage_ids = self._lora_admin_stage_ids(stage_id)
+        else:
+            info, is_llm = self._lora_stages()
+            routed = route_stage_lora_requests(lora_request, None, stages=info, entry_stage_id=0, final_stage_id=None)
+            # Routing already rejects an adapter whose own stages all lack LoRA;
+            # the entry-stage fallback skips an LLM entry stage without it.
+            llm_stage_ids = [i for i in routed if is_llm[i] and info[i].lora_enabled]
+            stage_ids = sorted({*llm_stage_ids, *(i for i, llm in enumerate(is_llm) if not llm)})
+            if not stage_ids:
+                raise ValueError(
+                    f"no stage serves LoRA adapter {lora_request.lora_name!r}: its weights carry no stage prefix "
+                    "and the entry stage does not have LoRA enabled; pass stage_id, or save it with its stage prefix"
+                )
+        results = await self._stage_lora_rpc("add_lora", stage_ids, (lora_request,))
+        loaded = [i for i, replies in results.items() if all(self._coerce_stage_bool(r) for r in replies)]
+        if results and len(loaded) == len(results):
+            return True
+        if loaded:
+            # All or nothing: a stage that loaded it would otherwise keep serving
+            # the adapter while the caller is told the load failed.
+            logger.warning(
+                "LoRA adapter %r failed to load on some stages; removing it from stages %s",
+                lora_request.lora_name,
+                loaded,
+            )
+            await self._stage_lora_rpc("remove_lora", loaded, (lora_request.lora_int_id,))
+        return False
 
-    async def list_loras(self) -> list[int]:
-        """List all loaded LoRA adapter IDs across stages."""
-        results = await self.collective_rpc(method="list_loras")
+    async def remove_lora(self, adapter_id: int, stage_id: int | None = None) -> bool:
+        """Remove a LoRA adapter from one stage, or from every stage that serves LoRA.
+
+        Returns True if any addressed stage had the adapter.
+        """
+        results = await self._stage_lora_rpc("remove_lora", self._lora_admin_stage_ids(stage_id), (adapter_id,))
+        return any(all(self._coerce_stage_bool(r) for r in replies) for replies in results.values())
+
+    async def list_loras(self, stage_id: int | None = None) -> list[int]:
+        """LoRA adapter ids loaded on one stage, or on any stage that serves LoRA."""
+        results = await self._stage_lora_rpc("list_loras", self._lora_admin_stage_ids(stage_id))
         merged: set[int] = set()
-        for result in results:
-            if isinstance(result, dict) and result.get("todo"):
-                continue
-            if isinstance(result, (list, set)):
-                for item in result:
-                    if isinstance(item, (list, set)):
-                        merged.update(item)
-                    elif isinstance(item, int):
-                        merged.add(item)
-            elif isinstance(result, int):
-                merged.add(result)
+        for replies in results.values():
+            for result in replies:
+                if isinstance(result, (list, set)):
+                    for item in result:
+                        if isinstance(item, (list, set)):
+                            merged.update(item)
+                        elif isinstance(item, int):
+                            merged.add(item)
+                elif isinstance(result, int):
+                    merged.add(result)
         return sorted(merged)
 
-    async def pin_lora(self, adapter_id: int) -> bool:
-        """Pin a LoRA adapter across stages."""
-        results = await self.collective_rpc(method="pin_lora", args=(adapter_id,))
-        concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
-        return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
+    async def pin_lora(self, adapter_id: int, stage_id: int | None = None) -> bool:
+        """Pin a LoRA adapter on one stage, or on every stage it is loaded on.
+
+        Returns False when no addressed stage has the adapter loaded.
+        """
+        if stage_id is not None:
+            stage_ids = self._lora_admin_stage_ids(stage_id)
+        else:
+            stage_ids = [i for i in self._lora_admin_stage_ids(None) if adapter_id in await self.list_loras(stage_id=i)]
+        if not stage_ids:
+            return False
+        results = await self._stage_lora_rpc("pin_lora", stage_ids, (adapter_id,))
+        return bool(results) and all(self._coerce_stage_bool(r) for replies in results.values() for r in replies)
 
     # ==================== Properties ====================
 
