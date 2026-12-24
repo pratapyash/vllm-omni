@@ -711,6 +711,7 @@ def test_qwen3_5_thinking_on_keeps_the_reasoning_from_the_talker(talker, qwen3_5
 
     assert all(payload is None for payload in payloads[: len(reasoning) + 1])
     assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert not any(p.meta.talker_no_speech for p in payloads if p is not None)
 
 
 @pytest.mark.parametrize("history", [False, True])
@@ -732,6 +733,8 @@ def test_qwen3_5_reply_that_never_leaves_its_thinking_is_silent(talker, qwen3_5)
 
     assert _sent(payloads) == []
     assert payloads[-1].meta.finished.item() is True
+    # The Talker ends this request with no frame (talker_reply_is_empty).
+    assert payloads[-1].meta.talker_no_speech is True
 
 
 def test_prompt_opens_a_thought():

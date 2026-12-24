@@ -203,6 +203,8 @@ class TalkerChunk:
     tts_bos: torch.Tensor | None = None
     tts_eos: torch.Tensor | None = None
     tts_pad: torch.Tensor | None = None
+    # Chunk 0 of a reply with no text: the Talker speaks nothing.
+    no_speech: bool = False
 
 
 class Layout:
@@ -241,6 +243,7 @@ class Layout:
             tts_bos=tts_bos,
             tts_eos=tts_eos,
             tts_pad=tts_pad,
+            no_speech=not qwen_ids,
         )
 
     def chunk(self, qwen_ids: Sequence[int], is_finished: bool) -> TalkerChunk | None:
@@ -557,7 +560,9 @@ def _payload(
         return OmniPayloadStruct(embed=embed, meta=MetaStruct(finished=finished), speaker=speaker, language=language)
     # The Talker takes its hidden-state rows from embed.prefill; none is read
     # because the prompt has no user turn.
-    meta = MetaStruct(finished=finished, prefill_holds_accept_hidden=True)
+    meta = MetaStruct(
+        finished=finished, prefill_holds_accept_hidden=True, talker_no_speech=True if chunk.no_speech else None
+    )
     return OmniPayloadStruct(
         embed=EmbeddingsStruct(
             prefill=chunk.prefill,

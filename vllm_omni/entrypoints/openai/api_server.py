@@ -912,6 +912,24 @@ def _resolve_default_chat_template_kwargs(engine_client: Any, args: Namespace) -
     return {**(deploy_defaults or {}), **resolve_default_chat_template_kwargs(args)}
 
 
+def _apply_deploy_reasoning_parser(engine_client: Any, args: Namespace) -> None:
+    """Use the deploy config's default_reasoning_parser when --reasoning-parser is not given.
+
+    The server parses responses with args.structured_outputs_config.reasoning_parser
+    (filled from --reasoning-parser at startup). A pipeline whose model writes
+    its reasoning before </think> names its parser in the deploy YAML, so the
+    reasoning goes to reasoning_content rather than content; the CLI flag wins.
+    """
+    structured = getattr(args, "structured_outputs_config", None)
+    if structured is None or structured.reasoning_parser:
+        return
+    deploy_path = getattr(engine_client, "config_path", None)
+    parser = load_deploy_config(deploy_path).default_reasoning_parser if deploy_path else None
+    if parser:
+        structured.reasoning_parser = parser
+        logger.info("Response reasoning parser %s from the deploy config", parser)
+
+
 def _init_chat_services(
     engine_client: EngineClient,
     state: State,
@@ -923,6 +941,7 @@ def _init_chat_services(
     enable_batch: bool,
 ) -> None:
     """Share chat setup while callers retain capability and endpoint gating."""
+    _apply_deploy_reasoning_parser(engine_client, args)
     # Serving classes cache system_fingerprint at init. Match upstream
     # init_generate_state: configure the mode before those constructors run.
     set_default_fingerprint_mode(
@@ -1032,6 +1051,7 @@ async def omni_init_app_state(
     # settings need not be carried through the engine or stage configurations.
     deploy_path = getattr(engine_client, "config_path", None)
     speech_cache_config = load_deploy_config(deploy_path).speech_cache if deploy_path else SpeechCacheConfig()
+    _apply_deploy_reasoning_parser(engine_client, args)
 
     # Get vllm_config from engine_client (following 0.14.0 pattern)
     vllm_config = await openai_app_state._get_vllm_config(engine_client)

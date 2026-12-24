@@ -651,9 +651,19 @@ Per turn, the caller chooses:
 In the `text_thinker_talker_*` pipelines the Talker speaks only the answer: the
 stage-0 handoff cuts the think span, and it reads the prompt to tell a reply
 that starts inside one (thinking on, where the prompt opens `<think>`) from one
-that does not. Stage 0's text output still holds the reasoning; split it at
-`</think>` where only the answer is wanted. `text_thinker_talker_qwen3_5.yaml`
-sets `reasoning_parser: qwen3` on stage 0.
+that does not. A reply with nothing to speak (it never leaves its reasoning, a
+tool-call-only turn, an empty reply) is silent: the Qwen3-Omni Talker's first
+sampled token is the codec end of speech, so no frame is decoded. Stage 0's
+text output still holds the reasoning; `AsyncOmni` / `Omni` callers split it
+at `</think>`. `text_thinker_talker_qwen3_5.yaml` sets `reasoning_parser: qwen3`
+on stage 0.
+
+On the OpenAI server, a deploy-level `default_reasoning_parser` names the
+response reasoning parser used when the server runs without
+`--reasoning-parser` (the flag wins). `text_thinker_talker_qwen3_5.yaml` sets
+`qwen3`, so a turn that thinks returns its reasoning in `reasoning_content` and
+the answer in `content`, also when streaming; with thinking off the reply stays
+in `content`.
 
 ### Worked override example
 

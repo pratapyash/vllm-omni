@@ -243,6 +243,9 @@ def test_qwen3_5_deploy_sets_the_qwen3_reasoning_parser_on_stage0_only(monkeypat
     )
     thinker, talker, code2wav = (config.stage_by_id(i) for i in range(3))
     assert thinker.reasoning_parser == "qwen3"
+    # The budget's forced end: a transition sentence, then the closing marker.
+    end = _stage_engine_args(thinker)["reasoning_config"]["reasoning_end_str"]
+    assert end.startswith("\n\nConsidering the limited time") and end.endswith("</think>\n\n")
     assert talker.reasoning_parser is None and code2wav.reasoning_parser is None
     assert _stage_engine_args(thinker)["reasoning_parser"] == "qwen3"
     assert "reasoning_parser" not in _stage_engine_args(talker)
@@ -276,11 +279,17 @@ def test_stage_reasoning_config_reaches_the_engine_args_as_a_reasoning_config(mo
 
     args = _stage_engine_args(config.stage_by_id(0))
 
-    assert isinstance(args["reasoning_config"], ReasoningConfig)
-    assert args["reasoning_config"].reasoning_end_str == end
+    # The engine args keep the mapping, as the legacy path does; the engine
+    # builder turns it into vLLM's ReasoningConfig (coerce_reasoning_config).
+    assert args["reasoning_config"] == {"reasoning_end_str": end}
+    coerced = stage_init_utils.coerce_reasoning_config(dict(args))
+    assert isinstance(coerced["reasoning_config"], ReasoningConfig)
+    assert coerced["reasoning_config"].reasoning_end_str == end
     # EngineArgs' own step, on a plain object: constructing EngineArgs resolves
     # its default model from the hub.
-    engine_args = SimpleNamespace(reasoning_parser=args["reasoning_parser"], reasoning_config=args["reasoning_config"])
+    engine_args = SimpleNamespace(
+        reasoning_parser=coerced["reasoning_parser"], reasoning_config=coerced["reasoning_config"]
+    )
     EngineArgs._set_default_reasoning_config_args(engine_args)
     assert engine_args.reasoning_config.reasoning_parser == "qwen3"
     assert "reasoning_config" not in _stage_engine_args(config.stage_by_id(1))

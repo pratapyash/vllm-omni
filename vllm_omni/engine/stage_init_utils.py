@@ -1223,16 +1223,14 @@ def _project_omni_stage_engine_args(
         if value is not None:
             engine_args[name] = copy.deepcopy(value)
 
-    # A stage's reasoning parser and ReasoningConfig (thinking_token_budget).
-    # EngineArgs sets reasoning_config.reasoning_parser on the object, so a
-    # mapping from a deploy file becomes the vLLM config here.
+    # A stage's reasoning parser and ReasoningConfig (thinking_token_budget),
+    # as given: a deploy-file mapping stays a mapping, like the legacy path;
+    # coerce_reasoning_config makes it vLLM's ReasoningConfig for EngineArgs.
     reasoning_parser = getattr(stage_config, "reasoning_parser", None)
     if reasoning_parser:
         engine_args["reasoning_parser"] = reasoning_parser
     reasoning_config = getattr(stage_config, "reasoning_config", None)
-    if isinstance(reasoning_config, Mapping):
-        engine_args["reasoning_config"] = ReasoningConfig(**reasoning_config)
-    elif reasoning_config is not None:
+    if reasoning_config is not None:
         engine_args["reasoning_config"] = copy.deepcopy(reasoning_config)
 
     # The legacy builder always emits this key, including for pipelines such
@@ -1577,6 +1575,19 @@ def _check_stage_device_layout(
         raise ValueError(message) from e
 
 
+def coerce_reasoning_config(engine_args: dict[str, Any]) -> dict[str, Any]:
+    """Turn a reasoning_config mapping into vLLM's ReasoningConfig, in place.
+
+    EngineArgs sets reasoning_config.reasoning_parser on the object when a
+    reasoning parser is given, so a mapping from a deploy file must become the
+    config object before EngineArgs is built.
+    """
+    reasoning_config = engine_args.get("reasoning_config")
+    if isinstance(reasoning_config, Mapping):
+        engine_args["reasoning_config"] = ReasoningConfig(**reasoning_config)
+    return engine_args
+
+
 def build_vllm_config(
     stage_config: Any,
     model: str,
@@ -1616,6 +1627,7 @@ def build_vllm_config(
     # Later, EngineArgs.create_engine_config() does
     #   self.structured_outputs_config.reasoning_parser = ...
     # which fails on a plain dict.  Reconstruct the dataclass here.
+    coerce_reasoning_config(filtered_engine_args_dict)
     soc = filtered_engine_args_dict.get("structured_outputs_config")
     if isinstance(soc, dict):
         from vllm.config import StructuredOutputsConfig

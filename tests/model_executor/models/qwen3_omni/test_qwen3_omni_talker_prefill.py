@@ -13,6 +13,7 @@ The fix returns empty talker inputs shaped consistently with
 ``_get_talker_user_parts`` instead of crashing. Pure shape test: no weights.
 """
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ import torch
 
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
+    talker_reply_is_empty,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -89,3 +91,60 @@ def test_empty_projection_result_survives_downstream_slicing():
         [_IM_START, _SYSTEM, 10, 11, _IM_START, _SYSTEM],
     )
     assert talker_embeds[0:4].shape[0] == 0
+
+
+# ----- A reply with nothing to speak --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("meta", "empty"),
+    [
+        ({"talker_no_speech": True}, True),
+        ({"talker_no_speech": True, "resumable": True}, False),
+        ({"talker_no_speech": False}, False),
+        ({}, False),
+    ],
+    ids=["flagged", "resumable", "flag-false", "no-flag"],
+)
+def test_talker_reply_is_empty(meta, empty):
+    assert talker_reply_is_empty({"meta": meta}) is empty
+
+
+def test_equal_ids_without_the_flag_are_not_empty():
+    """The 30B chunk 0 can carry ids.all == ids.prompt with the first spoken
+    token in embed.prefill only; only the handoff's flag means no speech."""
+    assert talker_reply_is_empty({"ids": {"prompt": [1, 2, 3], "all": [1, 2, 3]}, "meta": {}}) is False
+
+
+def test_talker_prefill_marks_a_reply_with_nothing_to_speak():
+    model = _make_model()
+    model.talker = SimpleNamespace(num_code_groups=4)
+    model._module_device = lambda module: torch.device("cpu")
+    model._talker_no_speech_req_ids = set()
+    model.talker_preprocess_prefill = lambda ids, embeds, payload: (ids, embeds, {})
+    embeds = torch.zeros(9, _HIDDEN)
+
+    def prefill(req_id, no_speech):
+        meta = {"talker_no_speech": True} if no_speech else {}
+        model.talker_preprocess(torch.zeros(9, dtype=torch.long), embeds, req_id=req_id, meta=meta, _omni_is_prefill=1)
+
+    prefill("r1", True)
+    prefill("r2", False)
+    assert model._talker_no_speech_req_ids == {"r1"}
+    # A request id used again for a reply that speaks drops a flag left by an
+    # earlier request that never reached its first sample.
+    prefill("r1", False)
+    assert model._talker_no_speech_req_ids == set()
+
+
+def test_the_30b_model_class_keeps_its_multimodal_processor():
+    """The processor decorator must sit on the model class, not on a helper above it."""
+    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
+
+    factory = Qwen3OmniMoeForConditionalGeneration.__dict__.get("_processor_factory")
+    assert factory is not None
+    assert factory.processor is qwen3_omni.Qwen3OmniMoeThinkerMultiModalProcessor
+    # No module-level function took the decorator instead.
+    for name, value in vars(qwen3_omni).items():
+        if inspect.isfunction(value):
+            assert "_processor_factory" not in value.__dict__, name

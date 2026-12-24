@@ -167,6 +167,10 @@ class OmniPayloadMeta(TypedDict, total=False):
     # embed.prefill also holds the accept-layer hidden state at multimodal
     # placeholder rows, so no hidden_states.output is sent (Qwen3-Omni chunk 0).
     prefill_holds_accept_hidden: bool
+    # The reply has nothing to speak (empty, never leaves its reasoning,
+    # tool-call only, handoff failure): the Qwen3-Omni Talker ends the request
+    # at its first step with the codec EOS. Set only by the handoff that knows.
+    talker_no_speech: bool
     # The Talker history scope a Qwen3-Omni chunk 0 was built for; set only
     # when the request asked for one (talker_history_scope.py).
     talker_history_scope: str
@@ -301,6 +305,7 @@ class MetaStruct(_StructBase):
     # Last JoyAI spoken sentence: Talker's coming 2150 finishes Code2Wav.
     joyai_finish_on_next_stop: bool | None = None
     prefill_holds_accept_hidden: bool | None = None
+    talker_no_speech: bool | None = None
     talker_history_scope: str | None = None
     codec_chunk_frames: int | None = None
     codec_left_context_frames: int | None = None
