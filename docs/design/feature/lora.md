@@ -144,6 +144,43 @@ embeddings handed to the talker (sampled tokens, the tts BOS/EOS/PAD
 embeddings) and the speculative payload are base embeddings, because their
 rows are not the forward batch's token rows.
 
+### Text-thinker-talker pipelines
+
+In `text_thinker_talker_{qwen3_5,voxtral,gemma4}` stage 0 is a plain vLLM
+model class (`Qwen3_5ForConditionalGeneration`, `VoxtralForConditionalGeneration`,
+`Gemma4ForConditionalGeneration`) with `model_stage` `text_thinker`, and
+stage 1 is the Qwen3-Omni talker above. `text_thinker_talker_qwen2_5_omni`
+uses the Qwen2.5-Omni thinker stage (`model_stage` `thinker`). Each stage
+takes its own LoRA options in the deploy YAML:
+
+```yaml
+stages:
+  - stage_id: 0
+    enable_lora: true
+    max_lora_rank: 32
+    max_loras: 2
+  - stage_id: 1
+    enable_lora: true
+    max_lora_rank: 8   # a talker voice adapter is rank 4
+    max_loras: 1
+```
+
+- Stage 0 serves what vLLM's class serves: an adapter on that checkpoint's
+  names (`model.language_model.layers.N.*` for Qwen3.5, including the
+  linear-attention `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a` and
+  `out_proj`) carries no stage prefix, so it reaches stage 0.
+- A talker voice adapter (`talker.*` keys) reaches stage 1, as in the
+  Qwen3-Omni pipeline.
+- One request with both: `lora_request=thinker_adapter,
+  stage_lora_requests={1: voice_adapter}` (or the voice adapter as
+  `lora_request` and `{0: thinker_adapter}`).
+- A Qwen3-Omni `thinker.*` adapter has no stage of that name here; it is
+  sent to stage 0 like any unprefixed adapter, whose modules its names do
+  not match.
+- An adapter file that holds unprefixed weights beside `talker.*` weights
+  applies only its talker part, with a warning: save the thinker part as its
+  own adapter.
+
 #### Trained talker voices
 
 A trained Qwen3-Omni talker voice is an attention LoRA (rank 4 on q/k/v/o of

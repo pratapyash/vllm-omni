@@ -357,7 +357,17 @@ def test_generate_forwards_stage_lora_requests_to_the_engine() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("pipeline_name", ["qwen3_omni_moe", "qwen2_5_omni", "text_thinker_talker_qwen2_5_omni"])
+@pytest.mark.parametrize(
+    "pipeline_name",
+    [
+        "qwen3_omni_moe",
+        "qwen2_5_omni",
+        "text_thinker_talker_qwen2_5_omni",
+        "text_thinker_talker_qwen3_5",
+        "text_thinker_talker_voxtral",
+        "text_thinker_talker_gemma4",
+    ],
+)
 def test_talker_stage_lora_reaches_only_the_talker_engine_args(
     tmp_path, monkeypatch: pytest.MonkeyPatch, pipeline_name: str
 ) -> None:
@@ -388,6 +398,52 @@ def test_talker_stage_lora_reaches_only_the_talker_engine_args(
     assert talker_args["model_stage"] == "talker"
     thinker_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model="unused")
     assert _LLM_LORA_ENGINE_FIELDS.isdisjoint(thinker_args)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_name", "thinker_stage"),
+    [
+        ("text_thinker_talker_qwen3_5", "text_thinker"),
+        ("text_thinker_talker_voxtral", "text_thinker"),
+        ("text_thinker_talker_gemma4", "text_thinker"),
+        ("text_thinker_talker_qwen2_5_omni", "thinker"),
+    ],
+)
+def test_text_thinker_and_talker_stages_each_get_their_own_lora_config(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, pipeline_name: str, thinker_stage: str
+) -> None:
+    """Stage 0 (a plain vLLM model class) and the Qwen3-Omni talker each take LoRA options of their own."""
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.engine import stage_init_utils
+
+    monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
+    pipeline = resolve_pipeline_config(pipeline_name, None)
+    assert pipeline is not None
+    deploy_path = tmp_path / "both_lora.yaml"
+    deploy_path.write_text(
+        f"pipeline: {pipeline_name}\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    enable_lora: true\n"
+        "    max_lora_rank: 32\n"
+        "    max_loras: 2\n"
+        "  - stage_id: 1\n"
+        "    enable_lora: true\n"
+        "    max_lora_rank: 8\n"
+        "    max_loras: 1\n"
+    )
+    config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(deploy_path))
+
+    assert config.stage_by_id(0).lora_config.max_lora_rank == 32
+    assert config.stage_by_id(1).lora_config.max_lora_rank == 8
+    assert config.stage_by_id(2).lora_config is None
+    thinker_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model="unused")
+    talker_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(config.stage_by_id(1), model="unused")
+    assert (thinker_args["enable_lora"], thinker_args["max_loras"]) == (True, 2)
+    assert (talker_args["enable_lora"], talker_args["max_loras"]) == (True, 1)
+    assert thinker_args["model_stage"] == thinker_stage
+    assert talker_args["model_stage"] == "talker"
 
 
 def test_streaming_updates_are_not_routed(mocker: MockerFixture) -> None:

@@ -134,6 +134,16 @@ def _routed_stages(
             for i in range(entry_stage_id + 1, final_stage_id + 1)
             if entry_name and stages[i].model_stage == entry_name and stages[i].lora_enabled
         ]
+    unrouted = sorted(names - pipeline_names)
+    if unrouted:
+        # e.g. a Qwen3.5 thinker part (model.*) saved beside a talker part.
+        logger.warning_once(
+            "LoRA adapter %r has weights under %s, which no stage of this pipeline is named after; "
+            "those weights are not applied. Save each stage's part as its own adapter and name the "
+            "stages with stage_lora_requests",
+            lora_request.lora_name,
+            ", ".join(repr(name) for name in unrouted),
+        )
     matched = [i for i in range(entry_stage_id, final_stage_id + 1) if stages[i].model_stage in names]
     enabled = [i for i in matched if stages[i].lora_enabled]
     disabled = [i for i in matched if not stages[i].lora_enabled]

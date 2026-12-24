@@ -19,6 +19,12 @@ from safetensors.torch import save_file
 from vllm.lora.request import LoRARequest
 
 from vllm_omni.lora.stage_routing import StageLoRAInfo, adapter_stage_names, route_stage_lora_requests
+from vllm_omni.model_executor.models.text_thinker_talker.pipeline import (
+    TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
+    TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
+    TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
+    TEXT_THINKER_TALKER_VOXTRAL_PIPELINE,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -271,3 +277,71 @@ def test_stage_without_lora_warns_once_per_adapter(tmp_path: Path, caplog: pytes
 def test_stage_lora_requests_must_be_a_mapping() -> None:
     with pytest.raises(ValueError, match="must map stage ids"):
         _route(None, [LoRARequest("a", 1, "/a")])
+
+
+# ---------------------------------------------------------------------------
+# Text-thinker-talker pipelines: another family's thinker, the Qwen3-Omni talker
+# ---------------------------------------------------------------------------
+
+# Qwen3.5 checkpoint names: full attention and the linear-attention (GDN) layers.
+_QWEN3_5_KEYS = (
+    "model.language_model.layers.3.self_attn.q_proj",
+    "model.language_model.layers.0.linear_attn.in_proj_qkv",
+    "model.language_model.layers.0.linear_attn.in_proj_z",
+    "model.language_model.layers.0.linear_attn.out_proj",
+    "model.language_model.layers.0.mlp.gate_proj",
+)
+
+
+def _text_thinker_stages(pipeline) -> tuple[StageLoRAInfo, ...]:
+    return tuple(
+        StageLoRAInfo(stage.model_stage, lora_enabled=stage.model_stage != "code2wav") for stage in pipeline.stages
+    )
+
+
+_TEXT_THINKER_PIPELINES = pytest.mark.parametrize(
+    "pipeline",
+    [
+        TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
+        TEXT_THINKER_TALKER_VOXTRAL_PIPELINE,
+        TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
+        TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
+    ],
+    ids=lambda pipeline: pipeline.model_type,
+)
+
+
+@_TEXT_THINKER_PIPELINES
+def test_thinker_family_adapter_reaches_stage_zero_only(tmp_path: Path, pipeline) -> None:
+    request = _adapter(tmp_path, "qwen3_5", *_QWEN3_5_KEYS)
+
+    assert _route(request, stages=_text_thinker_stages(pipeline)) == {0: request}
+
+
+@_TEXT_THINKER_PIPELINES
+def test_voice_adapter_reaches_the_qwen3_omni_talker(tmp_path: Path, pipeline) -> None:
+    request = _adapter(tmp_path, "voice", _TALKER_KEY)
+
+    assert _route(request, stages=_text_thinker_stages(pipeline)) == {1: request}
+    assert _route(request, stages=_text_thinker_stages(pipeline), final=0) == {}
+
+
+@_TEXT_THINKER_PIPELINES
+def test_thinker_adapter_and_voice_adapter_in_one_request(tmp_path: Path, pipeline) -> None:
+    thinker = _adapter(tmp_path, "qwen3_5", *_QWEN3_5_KEYS)
+    voice = _adapter(tmp_path, "voice", _TALKER_KEY)
+    stages = _text_thinker_stages(pipeline)
+
+    assert _route(thinker, {1: voice}, stages=stages) == {0: thinker, 1: voice}
+    assert _route(voice, {0: thinker}, stages=stages) == {0: thinker, 1: voice}
+
+
+def test_unprefixed_weights_beside_stage_weights_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """One file with a Qwen3.5 thinker part and a talker part: only the talker part has a stage."""
+    stages = _text_thinker_stages(TEXT_THINKER_TALKER_QWEN3_5_PIPELINE)
+    request = _adapter(tmp_path, "mixed", *_QWEN3_5_KEYS, _TALKER_KEY)
+
+    with caplog.at_level(logging.WARNING):
+        assert _route(request, stages=stages) == {1: request}
+
+    assert "'model'" in caplog.text and "stage_lora_requests" in caplog.text
