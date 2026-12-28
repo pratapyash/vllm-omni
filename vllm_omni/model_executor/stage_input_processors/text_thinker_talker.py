@@ -374,17 +374,22 @@ def _gemma4_text_decoder(model: str, revision: str | None) -> TextDecoder:
 
 QWEN3_5_THINK_OPEN = "<think>"
 QWEN3_5_THINK_CLOSE = "</think>"
+QWEN3_5_TOOL_CALL_OPEN = "<tool_call>"
+QWEN3_5_TOOL_CALL_CLOSE = "</tool_call>"
 
 
 def _qwen3_5_text_decoder(model: str, revision: str | None) -> TextDecoder:
-    """Qwen3.5: the raw tokenizers decoder, any think span cut.
+    """Qwen3.5: the raw tokenizers decoder, any think span and tool call cut.
 
     Every id from <|endoftext|> up is control (ChatML, tool and vision
-    markers). <think> and </think> are added tokens that are not special, so
-    they pass is_text_id for decode to cut the span. A prompt rendered with
-    thinking off closes the span itself and the reply holds none; with
-    thinking on the prompt opens it and the reply holds the reasoning and the
-    closing marker only (prompt_opens_thought).
+    markers). <think>, </think>, <tool_call> and </tool_call> are added
+    tokens that are not special, so they pass is_text_id for decode to cut
+    their spans. A prompt rendered with thinking off closes the think span
+    itself and the reply holds none; with thinking on the prompt opens it and
+    the reply holds the reasoning and the closing marker only
+    (prompt_opens_thought). A tool call is never spoken: an open call hides
+    everything after it, and a reply that is only a call has nothing to say.
+    Stage 0's own text output keeps the call; only the Talker loses it.
     """
     tokenizer = Tokenizer.from_file(_checkpoint_file(model, "tokenizer.json", revision))
     first_control_id = tokenizer.token_to_id("<|endoftext|>")
@@ -392,19 +397,24 @@ def _qwen3_5_text_decoder(model: str, revision: str | None) -> TextDecoder:
         raise ValueError(f"{model}: tokenizer has no <|endoftext|>")
     open_id = tokenizer.token_to_id(QWEN3_5_THINK_OPEN)
     close_id = tokenizer.token_to_id(QWEN3_5_THINK_CLOSE)
-    markers = {token_id for token_id in (open_id, close_id) if token_id is not None}
+    call_open_id = tokenizer.token_to_id(QWEN3_5_TOOL_CALL_OPEN)
+    call_close_id = tokenizer.token_to_id(QWEN3_5_TOOL_CALL_CLOSE)
+    markers = {token_id for token_id in (open_id, close_id, call_open_id, call_close_id) if token_id is not None}
 
     def decode(ids: list[int]) -> str:
-        visible = [i for i in without_channel_spans(ids, open_id, close_id) if i not in markers]
-        text = tokenizer.decode(visible, skip_special_tokens=True)
-        # The answer after a think span starts with the template's blank line.
-        return text.lstrip() if open_id is not None and open_id in ids else text
+        visible = without_channel_spans(ids, open_id, close_id)
+        visible = without_channel_spans(visible, call_open_id, call_close_id)
+        text = tokenizer.decode([i for i in visible if i not in markers], skip_special_tokens=True)
+        # The answer after a think span starts with the template's blank line,
+        # and a call-only reply may hold only blank lines: neither is speech.
+        return text.lstrip()
 
     def is_text_id(token_id: int) -> bool:
         return 0 <= token_id < first_control_id or token_id in markers
 
     # Read by _new_bridge: a prompt that ends inside a think span (thinking on)
-    # starts the reply inside it.
+    # starts the reply inside it. Only the think markers: tool calls and
+    # results of earlier turns do not open a span.
     decode.thought_marker_ids = (open_id, close_id)  # type: ignore[attr-defined]
     return decode, is_text_id
 

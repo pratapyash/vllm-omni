@@ -621,14 +621,20 @@ def test_unloadable_stage0_tokenizer_sends_an_empty_reply(talker, caplog):
 @pytest.fixture(scope="module")
 def qwen3_5(tmp_path_factory):
     """A Qwen3.5-shaped stage-0 checkpoint: the Qwen BPE with ChatML specials,
-    then <think> and </think> as added tokens that are not special."""
+    then <think>, </think>, <tool_call> and </tool_call> as added tokens that
+    are not special."""
     tokenizer = _qwen_like_tokenizer()
-    tokenizer.add_tokens([AddedToken(content, normalized=False, special=False) for content in ("<think>", "</think>")])
+    tokenizer.add_tokens(
+        [
+            AddedToken(content, normalized=False, special=False)
+            for content in ("<think>", "</think>", "<tool_call>", "</tool_call>")
+        ]
+    )
     directory = tmp_path_factory.mktemp("qwen3_5")
     tokenizer.save_pretrained(directory)
     ids = {
         token: tokenizer.convert_tokens_to_ids(token)
-        for token in ("<|endoftext|>", "<|im_end|>", "<think>", "</think>")
+        for token in ("<|endoftext|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>")
     }
     return SimpleNamespace(path=str(directory), tokenizer=tokenizer, ids=ids)
 
@@ -659,6 +665,72 @@ def test_qwen3_5_decoder_cuts_the_think_span(qwen3_5):
     # An open span hides everything after it; a stray close marker is not spoken.
     assert decode([open_id, *encode("the system")]) == ""
     assert decode([close_id, *encode(REPLY)]) == REPLY
+
+
+CALL = '\n{"name": "show_cue_card", "arguments": {"question": "Q", "sentence": "S"}}\n'
+
+
+def _call_ids(qwen3_5, body=CALL, *, closed=True):
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    tail = [qwen3_5.ids["</tool_call>"]] if closed else []
+    return [qwen3_5.ids["<tool_call>"], *encode(body), *tail]
+
+
+def test_qwen3_5_decoder_cuts_the_tool_call_span(qwen3_5):
+    decode, is_text_id = ttt.load_text_decoder("qwen3_5", qwen3_5.path, None)
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    open_id, close_id = qwen3_5.ids["<tool_call>"], qwen3_5.ids["</tool_call>"]
+    assert open_id > qwen3_5.ids["<|endoftext|>"] and is_text_id(open_id) and is_text_id(close_id)
+    # A call alone is no speech; speech before a call is spoken as it was.
+    assert decode(_call_ids(qwen3_5)) == ""
+    assert decode([*encode(REPLY), *_call_ids(qwen3_5)]) == REPLY
+    # An unclosed call hides everything after it; a stray close marker is not spoken.
+    assert decode([*encode(REPLY), *_call_ids(qwen3_5, closed=False)]) == REPLY
+    assert decode(_call_ids(qwen3_5, closed=False)) == ""
+    assert decode([close_id, *encode(REPLY)]) == REPLY
+
+
+def test_qwen3_5_decoder_cuts_a_think_span_and_a_tool_call_span(qwen3_5):
+    decode, _ = ttt.load_text_decoder("qwen3_5", qwen3_5.path, None)
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    thought = [qwen3_5.ids["<think>"], *encode("show the card"), qwen3_5.ids["</think>"]]
+    assert decode([*thought, *encode("\n\n"), *_call_ids(qwen3_5)]) == ""
+    assert decode([*thought, *encode("\n\n" + REPLY), *_call_ids(qwen3_5)]) == REPLY
+    # Either order: a call before a think span hides nothing after the span.
+    assert decode([*_call_ids(qwen3_5), *thought, *encode(REPLY)]) == REPLY
+    # A think marker inside a call body is part of the call, and the call hides it.
+    inner = [qwen3_5.ids["<tool_call>"], qwen3_5.ids["<think>"], *encode(CALL), qwen3_5.ids["</tool_call>"]]
+    assert decode([*encode(REPLY), *inner]) == REPLY
+
+
+@pytest.mark.parametrize("lead", ["", "\n\n"])
+def test_qwen3_5_call_only_reply_sends_the_talker_nothing_to_say(talker, qwen3_5, lead):
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    ids = [*encode(lead), *_call_ids(qwen3_5), qwen3_5.ids["<|im_end|>"]]
+    payloads = _qwen3_5_payloads(talker, qwen3_5, ids)
+    assert _sent(payloads) == []
+    sent = [payload for payload in payloads if payload is not None]
+    # The Talker is told there is nothing to speak, so it stays silent.
+    assert sent[0].meta.talker_no_speech is True
+    assert payloads[-1].meta.finished.item() is True
+
+
+def test_qwen3_5_earlier_tool_calls_in_the_prompt_do_not_open_a_span(talker, qwen3_5):
+    decode, _ = ttt.load_text_decoder("qwen3_5", qwen3_5.path, None)
+    assert decode.thought_marker_ids == (qwen3_5.ids["<think>"], qwen3_5.ids["</think>"])
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    prompt = [*_qwen3_5_prompt(qwen3_5, thinking=False), *_call_ids(qwen3_5)]
+    ids = [*encode(REPLY), qwen3_5.ids["<|im_end|>"]]
+    payloads = _qwen3_5_payloads(talker, qwen3_5, ids, request=_prompted(prompt))
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+
+
+def test_qwen3_5_speech_then_call_speaks_the_speech_only(talker, qwen3_5):
+    encode = lambda text: qwen3_5.tokenizer.encode(text, add_special_tokens=False)  # noqa: E731
+    ids = [*encode(REPLY), *_call_ids(qwen3_5), qwen3_5.ids["<|im_end|>"]]
+    payloads = _qwen3_5_payloads(talker, qwen3_5, ids)
+    assert _sent(payloads) == talker.tokenizer.encode(REPLY, add_special_tokens=False)
+    assert payloads[-1].meta.finished.item() is True
 
 
 @pytest.mark.parametrize("stop", ["<|im_end|>", "<|endoftext|>"])
