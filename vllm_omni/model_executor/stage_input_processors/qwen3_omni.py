@@ -991,6 +991,9 @@ def thinker2talker_async_chunk_prepare(model_config: Any, connector_config: Any 
 
 
 thinker2talker_async_chunk.supports_speak_text = True  # type: ignore[attr-defined]
+# A committed decode span (MTP) bypasses the speak_text branch above, so the
+# orchestrator refuses speak_text when the Thinker decodes speculatively.
+thinker2talker_async_chunk.speak_text_needs_plain_decode = True  # type: ignore[attr-defined]
 
 
 def thinker2talker_full_payload(

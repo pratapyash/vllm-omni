@@ -619,7 +619,7 @@ async def test_talker_history_scope_on_the_native_data_plane_reaches_the_thinker
             fixture.thread.join(timeout=5)
 
 
-def _speak_text_fixture(orchestrator_factory, processor: str):
+def _speak_text_fixture(orchestrator_factory, processor: str, speculative_config=None):
     """Text-out stage 0 -> audio stage 1 with async_chunk, both stages final."""
     path = f"vllm_omni.model_executor.stage_input_processors.{processor}"
     stage0 = FakeStageClient(stage_type="llm", final_output=True)
@@ -629,7 +629,10 @@ def _speak_text_fixture(orchestrator_factory, processor: str):
         [stage0, stage1],
         output_processors=processors,
         stage_vllm_configs=[
-            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64, custom_process_next_stage_input_func=path)),
+            SimpleNamespace(
+                model_config=SimpleNamespace(max_model_len=64, custom_process_next_stage_input_func=path),
+                speculative_config=speculative_config,
+            ),
             SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
         ],
         async_chunk=True,
@@ -710,6 +713,45 @@ async def test_speak_text_on_a_pipeline_that_does_not_read_it_fails_with_client_
     assert "not supported" in error.error
     assert stage0.add_request_calls == []
     assert "req-speak" not in fixture.orchestrator.request_states
+
+
+@pytest.mark.asyncio
+async def test_speak_text_with_a_speculative_qwen3_omni_thinker_fails_with_client_error(orchestrator_factory) -> None:
+    """The Qwen3-Omni processor reads speak_text only off a plain decode; an MTP
+    Thinker would speak its own one-token reply, so admission refuses it."""
+    fixture, stage0, _ = _speak_text_fixture(
+        orchestrator_factory,
+        "qwen3_omni.thinker2talker_async_chunk",
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=2),
+    )
+    await _enqueue_speak_text(fixture, {"speak_text": ["Say this."]})
+    error = await _wait_for_error_message(fixture, request_id="req-speak")
+    assert error.status_code == 400
+    assert error.fatal is False
+    assert "speculative decoding" in error.error
+    assert stage0.add_request_calls == []
+    assert "req-speak" not in fixture.orchestrator.request_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("processor", "speculative_config"),
+    [
+        pytest.param("qwen3_omni.thinker2talker_async_chunk", None, id="qwen3_omni_plain"),
+        pytest.param(
+            "text_thinker_talker.qwen3_5_thinker2talker_async_chunk",
+            SimpleNamespace(method="mtp", num_speculative_tokens=2),
+            id="text_thinker_speculative",
+        ),
+    ],
+)
+async def test_speak_text_is_admitted_where_the_processor_reads_it(
+    orchestrator_factory, processor, speculative_config
+) -> None:
+    fixture, stage0, _ = _speak_text_fixture(orchestrator_factory, processor, speculative_config=speculative_config)
+    await _enqueue_speak_text(fixture, {"speak_text": ["Say this."]})
+    await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+    assert stage0.add_request_calls[0][0].sampling_params.max_tokens == 1
 
 
 @pytest.mark.asyncio

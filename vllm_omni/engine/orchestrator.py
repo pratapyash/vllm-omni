@@ -4247,6 +4247,14 @@ class Orchestrator(OrchestratorBase):
             processor = getattr(importlib.import_module(module_path), func_name, None)
         if not getattr(processor, "supports_speak_text", False):
             raise OmniClientError("speak_text is not supported by this pipeline")
+        # A processor that reads the key only off a plain decode would, under
+        # speculative decoding, hand the Talker the entry stage's own reply.
+        entry_vllm_config = getattr(self.stage_pools[entry_stage_id], "stage_vllm_config", None)
+        if (
+            getattr(processor, "speak_text_needs_plain_decode", False)
+            and getattr(entry_vllm_config, "speculative_config", None) is not None
+        ):
+            raise OmniClientError("speak_text is not supported with speculative decoding on this pipeline's Thinker")
         # The Talker spends one token per audio frame, so its token budget is
         # also a budget of speech. One character per token is a coarse bound:
         # it holds at the usual speaking rate of an alphabetic script, while a
