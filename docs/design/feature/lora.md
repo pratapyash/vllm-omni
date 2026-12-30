@@ -211,6 +211,35 @@ of the codec table (2304-3071), so the rows of every voice are written into the
 checkpoint once, before the engine starts, and a request selects one by speaker
 name.
 
+#### Qwen3-TTS talker voices
+
+In `text_thinker_qwen3_tts_qwen3_5`, stage 1 is the Qwen3-TTS talker
+(`model_stage` `talker`). It serves LoRA on its backbone (vLLM's `Qwen3Model`:
+attention `qkv_proj` / `o_proj`, MLP `gate_up_proj` / `down_proj`); the codec
+embedding and head, the text embedding and projection, the speaker encoder and
+the code predictor are plain modules or run outside the main forward, so they
+are not served. `code_predictor.*` keys are skipped at load; an adapter that
+names another of them fails at load.
+
+A trained Qwen3-TTS CustomVoice voice is an attention LoRA plus one codec row per
+voice in `talker.model.codec_embedding`, at a row no preset reads. The trainer's
+`adapter.pt` (`meta` with rank and alpha, `names` relative to the talker, and
+parallel `A` / `B` lists) converts with
+`vllm_omni.model_executor.models.qwen3_tts.voice_adapter.convert_qwen3_tts_voice_adapter`
+to a PEFT adapter keyed `talker.model.layers.N.self_attn.<proj>`. The rows and
+their names in `talker_config.spk_id` are written into the checkpoint before the
+engine starts; a request selects its voice by `speaker` and sends the adapter as
+`stage_lora_requests={1: voice_adapter}`. Requests without it run the base
+weights, so the checkpoint's stock voices are unchanged.
+
+```yaml
+stages:
+  - stage_id: 1
+    enable_lora: true
+    max_lora_rank: 8   # vLLM's smallest rank above 1; serves the rank-4 voice
+    max_loras: 1
+```
+
 `max_loras` counts the LoRAs of running requests that a stage has parked while
 they wait for their next chunk (async_chunk), so a waiting request whose
 adapter has no free slot waits for a later step.
