@@ -1258,3 +1258,193 @@ def test_real_qwen3_5_decoder_and_stop_ids():
     answer = tokenizer.encode("Hello there.", add_special_tokens=False).ids
     assert decode([i for i in (*thought, *answer, stop_ids[0]) if is_text_id(i)]) == "Hello there."
     assert decode([i for i in thought[:2] if is_text_id(i)]) == ""
+
+
+# ----- Qwen3.5 -> Qwen3-TTS talker ----------------------------------------------
+
+ENGLISH_ID = 2050
+
+
+@pytest.fixture(scope="module")
+def qwen3_tts(tmp_path_factory):
+    """A Qwen3-TTS-shaped checkpoint: the Qwen BPE and a talker_config with one
+    language. The handoff reads only the tokenizer and the config."""
+    directory = tmp_path_factory.mktemp("qwen3_tts")
+    tokenizer = _qwen_like_tokenizer()
+    tokenizer.save_pretrained(directory)
+    config = {
+        "model_type": "qwen3_tts",
+        "talker_config": {
+            "codec_language_id": {"english": ENGLISH_ID},
+            "spk_id": {"ryan": 3060, "hope": 3000},
+            "spk_is_dialect": {"ryan": False, "hope": False},
+        },
+    }
+    (directory / "config.json").write_text(json.dumps(config))
+    return SimpleNamespace(path=str(directory), tokenizer=tokenizer)
+
+
+@pytest.fixture(autouse=True)
+def _clear_qwen3_tts_caches():
+    yield
+    ttt.load_qwen3_tts_resources.cache_clear()
+    ttt._qwen3_tts_prompt_sizer.cache_clear()
+
+
+def _tts_request(output_ids, *, speaker="hope", language="english", instruct=None, request_id="r"):
+    request = _request(output_ids, request_id)
+    entries = {"speaker": SimpleNamespace(list_data=[speaker]), "language": SimpleNamespace(list_data=[language])}
+    if instruct is not None:
+        entries["instruct"] = SimpleNamespace(list_data=[instruct])
+    request.additional_information = SimpleNamespace(entries=entries)
+    return request
+
+
+def _tts_payloads(qwen3_tts, qwen3_5, output_ids, *, request=_tts_request):
+    manager = _Manager(qwen3_tts.path, qwen3_5.path)
+    return [
+        ttt.qwen3_5_thinker2qwen3_tts_async_chunk(
+            manager, None, request(output_ids[:end]), is_finished=end == len(output_ids)
+        )
+        for end in range(1, len(output_ids) + 1)
+    ]
+
+
+def _encode(tokenizer, text):
+    return tokenizer.encode(text, add_special_tokens=False)
+
+
+def test_qwen3_tts_processor_flags():
+    processor = ttt.qwen3_5_thinker2qwen3_tts_async_chunk
+    assert processor._requires_full_token_history is True
+    assert processor.requires_token_updates is True
+    assert processor.supports_speak_text is True
+    assert processor.takes_talker_history_scope is False
+    assert processor.talker_prompt_len is ttt.qwen3_tts_talker_prompt_len
+    assert callable(ttt.qwen3_5_thinker2qwen3_tts_async_chunk_prepare)
+
+
+def test_qwen3_tts_prepare_loads_the_tokenizer_and_refuses_a_missing_talker_model(qwen3_tts, qwen3_5):
+    model_config = SimpleNamespace(model=qwen3_5.path, tokenizer=qwen3_5.path, tokenizer_revision=None)
+    ttt.qwen3_5_thinker2qwen3_tts_async_chunk_prepare(
+        model_config=model_config, connector_config={"extra": {ttt.TALKER_MODEL_KEY: qwen3_tts.path}}
+    )
+    assert ttt.load_qwen3_tts_resources.cache_info().currsize == 1
+    with pytest.raises(ValueError, match="talker_model"):
+        ttt.qwen3_5_thinker2qwen3_tts_async_chunk_prepare(model_config=model_config, connector_config={"extra": {}})
+
+
+def test_qwen3_tts_chunk0_waits_for_two_ids_and_carries_the_request(qwen3_tts, qwen3_5):
+    ids = [*_encode(qwen3_5.tokenizer, REPLY), qwen3_5.ids["<|im_end|>"]]
+    payloads = _tts_payloads(qwen3_tts, qwen3_5, ids, request=partial_request(instruct="Speak warmly."))
+    sent = [p for p in payloads if p is not None]
+    first = sent[0]
+    assert len(first.input_stream["token_ids"]) >= 2
+    assert first.task_type == ["CustomVoice"]
+    assert first.speaker == "hope"
+    assert first.language == ["english"]
+    assert first.instruct == ["Speak warmly."]
+    assert first.meta.talker_no_speech is None
+    assert first.embed is None and first.ids is None
+    # Later chunks carry only the snapshot and the finish flag.
+    assert all(p.task_type is None and p.speaker is None and p.instruct is None for p in sent[1:])
+
+
+def partial_request(**kwargs):
+    return lambda output_ids: _tts_request(output_ids, **kwargs)
+
+
+def test_qwen3_tts_chunks_carry_a_growing_snapshot_that_ends_final(qwen3_tts, qwen3_5):
+    ids = [*_encode(qwen3_5.tokenizer, REPLY), qwen3_5.ids["<|im_end|>"]]
+    payloads = _tts_payloads(qwen3_tts, qwen3_5, ids)
+    sent = [p for p in payloads if p is not None]
+    snapshots = [p.input_stream["token_ids"] for p in sent]
+    for earlier, later in zip(snapshots, snapshots[1:]):
+        assert later[: len(earlier)] == earlier
+    assert snapshots[-1] == _encode(qwen3_tts.tokenizer, REPLY)
+    assert [p.input_stream["final"] for p in sent] == [False] * (len(sent) - 1) + [True]
+    assert sent[-1].meta.finished.item() is True
+    # A step that adds no Qwen3-TTS id sends nothing before the reply ends.
+    assert len(sent) <= len(snapshots[-1])
+
+
+def test_qwen3_tts_reasoning_and_tool_calls_never_reach_the_talker(qwen3_tts, qwen3_5):
+    thought = [qwen3_5.ids["<think>"], *_encode(qwen3_5.tokenizer, "show the card"), qwen3_5.ids["</think>"]]
+    ids = [*thought, *_encode(qwen3_5.tokenizer, "\n\n" + REPLY), *_call_ids(qwen3_5), qwen3_5.ids["<|im_end|>"]]
+    sent = [p for p in _tts_payloads(qwen3_tts, qwen3_5, ids) if p is not None]
+    assert sent[-1].input_stream["token_ids"] == _encode(qwen3_tts.tokenizer, REPLY)
+
+
+def test_qwen3_tts_call_only_reply_is_no_speech(qwen3_tts, qwen3_5):
+    ids = [*_call_ids(qwen3_5), qwen3_5.ids["<|im_end|>"]]
+    sent = [p for p in _tts_payloads(qwen3_tts, qwen3_5, ids) if p is not None]
+    first = sent[0]
+    assert first.meta.talker_no_speech is True
+    # The talker prefill needs a text body; nothing more follows it.
+    assert first.input_stream == {"token_ids": _encode(qwen3_tts.tokenizer, "."), "final": True}
+    assert sent[-1].meta.finished.item() is True
+
+
+def test_qwen3_tts_speak_text_goes_out_in_chunk0(qwen3_tts, qwen3_5):
+    def request(output_ids):
+        req = _tts_request(output_ids)
+        req.additional_information.entries["speak_text"] = SimpleNamespace(list_data=[REPLY])
+        return req
+
+    payloads = _tts_payloads(qwen3_tts, qwen3_5, [5, 6], request=request)
+    assert payloads[0].input_stream["token_ids"] == _encode(qwen3_tts.tokenizer, REPLY)
+    assert payloads[0].speaker == "hope"
+
+
+def test_qwen3_tts_failure_before_chunk0_is_no_speech(qwen3_tts, qwen3_5, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ttt, "_new_bridge", broken)
+    (payload,) = [p for p in _tts_payloads(qwen3_tts, qwen3_5, [5]) if p is not None]
+    assert payload.meta.talker_no_speech is True
+    assert payload.input_stream["final"] is True
+
+
+def test_qwen3_tts_payload_survives_the_data_plane_round_trip(qwen3_tts, qwen3_5):
+    from vllm_omni.data_entry_keys import flatten_payload, unflatten_payload
+
+    ids = [*_encode(qwen3_5.tokenizer, REPLY), qwen3_5.ids["<|im_end|>"]]
+    first = next(p for p in _tts_payloads(qwen3_tts, qwen3_5, ids) if p is not None)
+    restored = unflatten_payload(flatten_payload(to_dict(first)))
+    assert restored["input_stream"] == first.input_stream
+    assert restored["task_type"] == ["CustomVoice"]
+
+
+@pytest.mark.parametrize(
+    "language, instruct, extra",
+    [("english", None, 0), ("auto", None, -1), ("english", "Speak warmly.", None)],
+    ids=["language", "auto", "instruct"],
+)
+def test_qwen3_tts_talker_prompt_len(qwen3_tts, language, instruct, extra):
+    info = {"speaker": ["hope"], "language": [language], "task_type": ["CustomVoice"]}
+    if instruct is not None:
+        info["instruct"] = [instruct]
+    size = ttt.qwen3_tts_talker_prompt_len(info, 10, qwen3_tts.path)
+    if extra is None:
+        rows = len(_encode(qwen3_tts.tokenizer, f"<|im_start|>user\n{instruct}<|im_end|>\n"))
+        assert size == 10 + rows
+    else:
+        # 3 role rows, the codec prefix (one more row with a language), the first text row.
+        assert size == 10 + extra
+    assert ttt.qwen3_tts_talker_prompt_len(None, 10, qwen3_tts.path) == 10
+    assert ttt.qwen3_tts_talker_prompt_len(info, 10, None) == 10
+
+
+def test_qwen3_tts_snapshots_replace_on_the_data_plane(qwen3_tts, qwen3_5):
+    """The sender accumulates a request's chunks; list fields append unless a
+    payload names them in meta.override_keys. Snapshots must replace."""
+    ids = [*_encode(qwen3_5.tokenizer, REPLY), qwen3_5.ids["<|im_end|>"]]
+    sent = [p for p in _tts_payloads(qwen3_tts, qwen3_5, ids) if p is not None]
+    plane = object.__new__(OmniRunnerDataPlane)
+    plane._send_side_request_payload = {}
+    merged = None
+    for payload in sent:
+        merged = plane._accumulate_payload("r", to_dict(payload))
+    assert merged["input_stream"]["token_ids"] == _encode(qwen3_tts.tokenizer, REPLY)
+    assert merged["input_stream"]["final"] is True

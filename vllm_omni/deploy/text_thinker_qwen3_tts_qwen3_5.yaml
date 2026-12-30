@@ -1,0 +1,148 @@
+# Text Thinker -> Qwen3-TTS talker pipeline: Qwen3.5 (text in, text out) as
+# stage 0, the Qwen3-TTS CustomVoice talker as stage 1 and its Code2Wav as
+# stage 2. The turn reaches stage 0 as text; the handoff sends the talker the
+# reply's text ids as they arrive (input_stream), cut of reasoning and tool
+# calls, and the talker embeds them itself.
+#
+# Stages 1 and 2 set model to a Qwen3-TTS CustomVoice checkpoint, and the
+# connector extra sets talker_model to the same checkpoint (the handoff reads
+# its tokenizer). Per request: additional_information speaker (a spk_id name of
+# the checkpoint), language (default Auto) and instruct (optional).
+#
+# The talker takes only the reply's text: a request with a Talker history scope
+# or handoff slice is refused.
+#
+# LoRA is off. To serve voice adapters per request, add enable_lora,
+# max_lora_rank and max_loras to stage 1; an adapter keyed talker.* routes to
+# it. Routing and limits: docs/design/feature/lora.md.
+pipeline: text_thinker_qwen3_tts_qwen3_5
+default_chat_template_kwargs:
+  enable_thinking: false
+default_reasoning_parser: qwen3
+model_runner: v2
+async_chunk: true
+trust_remote_code: true
+dtype: bfloat16
+distributed_executor_backend: mp
+data_parallel_size: 1
+pipeline_parallel_size: 1
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      talker_model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+      codec_streaming: true
+      # The first chunk is 12 frames (960 ms of audio): a 1-frame first chunk
+      # leaves the listener waiting about half a second for the next 25-frame
+      # chunk. talker_first_audio would bypass initial_codec_chunk_frames.
+      talker_first_audio: false
+      decode_streaming: false
+      codec_chunk_frames: 25
+      codec_left_context_frames: 72
+      initial_codec_chunk_frames: 12
+      decode_batch_max_size: 4
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    # Thinking is chosen per turn by the prompt (off by default, see
+    # default_chat_template_kwargs above): enable_thinking false closes the
+    # think span in the prompt; true opens one and the reply starts with the
+    # reasoning. The Talker speaks only the answer after </think> either way.
+    # The parser lets a request cap its reasoning with
+    # SamplingParams.thinking_token_budget; it changes nothing for a request
+    # without one. At the budget vLLM forces reasoning_end_str. A bare
+    # </think> lets Qwen3.5 carry on reasoning after it, which the Talker then
+    # speaks (seen at a 32-token budget); the transition sentence before it,
+    # Qwen's own budget wording, makes the model answer. It sits inside the
+    # think span, so it is not spoken.
+    reasoning_parser: qwen3
+    reasoning_config:
+      reasoning_end_str: "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
+    # Text in, text out: no item of any modality, so the vision tower is
+    # never profiled or fed.
+    limit_mm_per_prompt:
+      audio: 0
+      image: 0
+      video: 0
+    max_num_seqs: 4
+    max_num_batched_tokens: 32768
+    max_model_len: 16384
+    gpu_memory_utilization: 0.5
+    kv_cache_memory_bytes: 4294967296
+    enable_prefix_caching: false
+    compilation_config:
+      cudagraph_capture_sizes: [1, 2, 3, 4]
+    tensor_parallel_size: 1
+    enforce_eager: false
+    async_scheduling: false
+    enable_chunked_prefill: true
+    output_connectors:
+      to_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      # Qwen's non-thinking settings (model card).
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 20
+      max_tokens: 256
+      repetition_penalty: 1.05
+      # <|im_end|> (248046) and <|endoftext|> (248044).
+      stop_token_ids: [248046, 248044]
+
+  - stage_id: 1
+    model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    # The talker prompt with a language and no instruct: 3 role rows, 6 codec
+    # prefix rows, the first text row. A request with an instruct gets a
+    # placeholder sized from its own prompt.
+    hf_overrides:
+      async_chunk_prewarm_prompt_len: 10
+    devices: "0"
+    max_num_seqs: 16
+    max_num_batched_tokens: 512
+    max_model_len: 4096
+    gpu_memory_utilization: 0.12
+    enable_prefix_caching: false
+    trust_remote_code: true
+    tensor_parallel_size: 1
+    enforce_eager: false
+    async_scheduling: false
+    input_connectors:
+      from_stage_0: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.9
+      top_k: 50
+      # One codec frame per step at 12.5 Hz: 1024 caps a reply's speech at
+      # about 82 s.
+      max_tokens: 1024
+      # Official qwen-tts generates with min_new_tokens=2 (#4962). A reply with
+      # nothing to speak samples only the codec EOS until it stops.
+      min_tokens: 2
+      repetition_penalty: 1.05
+      stop_token_ids: [2150]
+    subtalker_sampling_params:
+      do_sample: true
+      temperature: 0.9
+      top_k: 50
+      top_p: 1.0
+
+  - stage_id: 2
+    model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    dtype: bfloat16
+    devices: "0"
+    max_num_seqs: 16
+    gpu_memory_utilization: 0.08
+    enforce_eager: false
+    trust_remote_code: true
+    enable_prefix_caching: false
+    async_scheduling: false
+    max_num_batched_tokens: 65536
+    max_model_len: 65536
+    input_connectors:
+      from_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      repetition_penalty: 1.0

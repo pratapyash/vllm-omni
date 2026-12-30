@@ -493,12 +493,122 @@ def load_talker_resources(model: str, revision: str | None = None) -> TalkerReso
     )
 
 
+# ----- Qwen3-TTS talker -------------------------------------------------------
+#
+# The Qwen3-TTS talker embeds text itself (its text_embedding and
+# text_projection), so the handoff sends Qwen3-TTS text ids, not embedding
+# rows. Each payload carries the reply's ids so far as input_stream
+# {"token_ids": [...], "final": bool}; the talker projects the ids it has not
+# read yet at every step and appends the text EOS once final (the talker side
+# of vllm-project/vllm-omni#9799). Chunk 0 also carries speaker, language,
+# instruct and task_type CustomVoice. The chunk adapter parks the talker until
+# the next chunk, each chunk adds at least one id and chunk 0 waits for two,
+# so the talker never runs out of text before the reply ends.
+
+
+@dataclass(frozen=True)
+class Qwen3TTSResources:
+    spec: Qwen3TTSStreamingTokenizerSpec
+    # The text body of a prefill with nothing to speak: the talker prefill
+    # needs one, and its sampler ends the request with the codec EOS before
+    # any frame (meta.talker_no_speech).
+    placeholder_ids: tuple[int, ...]
+
+
+@cache
+def load_qwen3_tts_resources(model: str, revision: str | None = None) -> Qwen3TTSResources:
+    """The Qwen3-TTS checkpoint's tokenizer rules."""
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+    spec = Qwen3TTSStreamingTokenizerSpec(tokenizer.backend_tokenizer)
+    placeholder = tuple(spec.create_stream()._encode_text(".", final=True))
+    return Qwen3TTSResources(spec=spec, placeholder_ids=placeholder)
+
+
+@dataclass
+class Qwen3TTSChunk:
+    """One Qwen3-TTS talker payload: the reply's ids so far."""
+
+    token_ids: list[int]
+    first: bool
+    no_speech: bool = False
+
+
+class Qwen3TTSLayout:
+    """Lays one request's Qwen ids out as Qwen3-TTS talker chunks."""
+
+    def __init__(self, placeholder_ids: Sequence[int]) -> None:
+        self.placeholder_ids = list(placeholder_ids)
+        self.sent = 0
+        self.started = False
+
+    def first_chunk(self, qwen_ids: Sequence[int]) -> Qwen3TTSChunk:
+        """Chunk 0 for the ids known so far; it does not advance the layout."""
+        ids = list(qwen_ids)
+        return Qwen3TTSChunk(token_ids=ids or list(self.placeholder_ids), first=True, no_speech=not ids)
+
+    def chunk(self, qwen_ids: Sequence[int], is_finished: bool) -> Qwen3TTSChunk | None:
+        """The next chunk, or None when there is nothing to send yet."""
+        if not self.started:
+            if len(qwen_ids) < 2 and not is_finished:
+                return None
+            chunk = self.first_chunk(qwen_ids)
+            self.started = True
+        else:
+            if len(qwen_ids) == self.sent and not is_finished:
+                return None
+            chunk = Qwen3TTSChunk(token_ids=list(qwen_ids), first=False)
+        self.sent = len(qwen_ids)
+        return chunk
+
+
+def _request_list_entry(request: Any, key: str) -> list[Any] | None:
+    """A list-valued additional_information entry of an engine request."""
+    entries = getattr(getattr(request, "additional_information", None), "entries", None)
+    entry = entries.get(key) if isinstance(entries, dict) else None
+    data = getattr(entry, "list_data", None)
+    return data if isinstance(data, list) and data else None
+
+
+# Each payload carries the whole reply so far: the data plane must replace the
+# ids it holds, not append them (lists are appended by default).
+_SNAPSHOT_KEYS = [("input_stream", "token_ids")]
+
+
+def _qwen3_tts_payload(
+    chunk: Qwen3TTSChunk,
+    is_finished: bool,
+    speaker: Any = None,
+    language: Any = None,
+    instruct: Any = None,
+) -> OmniPayloadStruct:
+    finished = torch.tensor(is_finished, dtype=torch.bool)
+    # Nothing more is spoken after a no-speech chunk 0.
+    stream = {"token_ids": list(chunk.token_ids), "final": bool(is_finished or chunk.no_speech)}
+    if not chunk.first:
+        return OmniPayloadStruct(
+            input_stream=stream, meta=MetaStruct(finished=finished, override_keys=list(_SNAPSHOT_KEYS))
+        )
+    meta = MetaStruct(
+        finished=finished,
+        talker_no_speech=True if chunk.no_speech else None,
+        override_keys=list(_SNAPSHOT_KEYS),
+    )
+    return OmniPayloadStruct(
+        input_stream=stream,
+        task_type=["CustomVoice"],
+        instruct=instruct,
+        meta=meta,
+        speaker=speaker,
+        language=language,
+    )
+
+
 # ----- the processor ----------------------------------------------------------
 
 
 @dataclass
 class _HandoffState:
-    layout: Layout
+    layout: Layout | Qwen3TTSLayout
     # None once the request's text can no longer be bridged.
     bridge: TextBridge | GivenText | None
     chunk0_sent: bool = False
@@ -522,7 +632,21 @@ def _stage0_text_decoder(family: str, model_config: Any) -> TextDecoder:
     return load_text_decoder(family, stage0_model, getattr(model_config, "tokenizer_revision", None))
 
 
-def prepare_text_thinker_handoff(family: str, model_config: Any, connector_config: Any) -> None:
+# The downstream talker a processor feeds.
+OMNI_TALKER = "qwen3_omni"
+QWEN3_TTS_TALKER = "qwen3_tts"
+
+
+def _talker_resources(talker_kind: str, connector_config: Any) -> TalkerResources | Qwen3TTSResources:
+    model = _talker_model_from(connector_config)
+    if talker_kind == QWEN3_TTS_TALKER:
+        return load_qwen3_tts_resources(model)
+    return load_talker_resources(model)
+
+
+def prepare_text_thinker_handoff(
+    family: str, model_config: Any, connector_config: Any, talker_kind: str = OMNI_TALKER
+) -> None:
     """Load everything the handoff reads before the stage serves.
 
     Raises on a missing or unreadable talker_model, a Talker checkpoint
@@ -530,7 +654,7 @@ def prepare_text_thinker_handoff(family: str, model_config: Any, connector_confi
     stage-0 tokenizer. The connector runtime calls it once at stage start
     through the processors' _prepare peers below, so those fail stage start.
     """
-    load_talker_resources(_talker_model_from(connector_config))
+    _talker_resources(talker_kind, connector_config)
     _stage0_text_decoder(family, model_config)
 
 
@@ -542,7 +666,9 @@ def _stop_strings(request: Any) -> tuple[tuple[str, ...], bool]:
     return tuple(str(s) for s in stop), bool(getattr(params, "include_stop_str_in_output", False))
 
 
-def _new_bridge(family: str, transfer_manager: Any, talker: TalkerResources, request: Any) -> TextBridge | GivenText:
+def _new_bridge(
+    family: str, transfer_manager: Any, talker: TalkerResources | Qwen3TTSResources, request: Any
+) -> TextBridge | GivenText:
     speak_text = read_speak_text(request)
     if speak_text is not None:
         # Not feed(): it reads a literal "<|im_start|>" as the control id, and
@@ -595,10 +721,11 @@ def _new_state(
     request_id: Any,
     *,
     last_try: bool,
+    talker_kind: str = OMNI_TALKER,
 ) -> _HandoffState | None:
     """The request's state, or None when the Talker checkpoint cannot be read."""
     try:
-        talker = load_talker_resources(_talker_model_from(getattr(transfer_manager.connector, "config", None)))
+        talker = _talker_resources(talker_kind, getattr(transfer_manager.connector, "config", None))
     except Exception:
         if last_try:
             logger.exception(
@@ -613,7 +740,10 @@ def _new_state(
                 request_id,
             )
         return None
-    layout = Layout(talker.embed, talker.prompt_ids, talker.tts_ids)
+    if isinstance(talker, Qwen3TTSResources):
+        layout: Layout | Qwen3TTSLayout = Qwen3TTSLayout(talker.placeholder_ids)
+    else:
+        layout = Layout(talker.embed, talker.prompt_ids, talker.tts_ids)
     try:
         bridge = _new_bridge(family, transfer_manager, talker, request)
     except Exception:
@@ -628,16 +758,7 @@ def _step(state: _HandoffState, request: Any, request_id: Any, is_finished: bool
         try:
             bridge.step(list(request.output_token_ids or ()), is_finished)
             chunk = state.layout.chunk(bridge.qwen_ids, is_finished)
-            payload = (
-                None
-                if chunk is None
-                else _payload(
-                    chunk,
-                    is_finished,
-                    extract_speaker_from_request(request),
-                    extract_language_from_request(request),
-                )
-            )
+            payload = None if chunk is None else _chunk_payload(chunk, is_finished, request)
         except Exception:
             logger.exception(
                 "Text Thinker -> Talker handoff failed for request %s; it sends %s",
@@ -652,15 +773,29 @@ def _step(state: _HandoffState, request: Any, request_id: Any, is_finished: bool
                     request_id,
                     bridge.non_prefix,
                 )
-            if payload is not None and payload.ids is not None:
+            if payload is not None and (payload.ids is not None or payload.task_type is not None):
                 state.chunk0_sent = True
             return payload
     if state.chunk0_sent:
         return None
     # The Talker's prefill needs chunk 0 before the request ends: send an
-    # empty reply, which it answers with silence.
+    # empty reply, which it answers with silence. Nothing is read off the
+    # request here, since that read may be what failed; the Talker keeps the
+    # request fields its placeholder already carries.
     state.chunk0_sent = True
-    return _payload(state.layout.first_chunk([]), is_finished)
+    return _chunk_payload(state.layout.first_chunk([]), is_finished, None)
+
+
+def _chunk_payload(chunk: TalkerChunk | Qwen3TTSChunk, is_finished: bool, request: Any | None) -> OmniPayloadStruct:
+    speaker = language = instruct = None
+    if request is not None:
+        speaker = extract_speaker_from_request(request)
+        language = extract_language_from_request(request)
+        if isinstance(chunk, Qwen3TTSChunk) and chunk.first:
+            instruct = _request_list_entry(request, "instruct")
+    if isinstance(chunk, Qwen3TTSChunk):
+        return _qwen3_tts_payload(chunk, is_finished, speaker, language, instruct)
+    return _payload(chunk, is_finished, speaker, language)
 
 
 def text_thinker2talker_async_chunk(
@@ -668,6 +803,7 @@ def text_thinker2talker_async_chunk(
     transfer_manager: Any,
     request: Any,
     is_finished: bool,
+    talker_kind: str = OMNI_TALKER,
 ) -> OmniPayloadStruct | None:
     """One step of the handoff for a Thinker of the given family.
 
@@ -683,7 +819,9 @@ def text_thinker2talker_async_chunk(
             if state is _FAILED or (state is _DEFERRED and not is_finished):
                 return None
             last_try = is_finished or state is _DEFERRED
-            state = _new_state(family, transfer_manager, request, request_id, last_try=last_try)
+            state = _new_state(
+                family, transfer_manager, request, request_id, last_try=last_try, talker_kind=talker_kind
+            )
             if state is None:
                 slots[request_id] = {_STATE_KEY: _FAILED if last_try else _DEFERRED}
                 return None
@@ -738,6 +876,16 @@ def qwen3_5_thinker2talker_async_chunk(
     return text_thinker2talker_async_chunk("qwen3_5", transfer_manager, request, is_finished)
 
 
+def qwen3_5_thinker2qwen3_tts_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: Any,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Async-chunk processor: a text-only Qwen3.5 Thinker for the Qwen3-TTS talker."""
+    return text_thinker2talker_async_chunk("qwen3_5", transfer_manager, request, is_finished, QWEN3_TTS_TALKER)
+
+
 # The handoff reads the request's full output ids every step, and a step can
 # carry no payload (a text-only stage 0 emits none). The MRv2 native data
 # plane calls the processor on such steps, with the token history included
@@ -748,14 +896,57 @@ for _processor in (
     voxtral_thinker2talker_async_chunk,
     gemma4_thinker2talker_async_chunk,
     qwen3_5_thinker2talker_async_chunk,
+    qwen3_5_thinker2qwen3_tts_async_chunk,
 ):
     setattr(_processor, "_requires_full_token_history", True)
     _processor.requires_token_updates = True  # type: ignore[attr-defined]
     _processor.supports_speak_text = True  # type: ignore[attr-defined]
 del _processor
 
+
+@cache
+def _qwen3_tts_prompt_sizer(talker_model: str) -> Callable[[dict[str, Any]], int]:
+    """The talker's own prompt-length estimate, bound to a checkpoint."""
+    from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
+
+    tokenizer = AutoTokenizer.from_pretrained(talker_model)
+    with open(_checkpoint_file(talker_model, "config.json", None)) as f:
+        talker_config = json.load(f).get("talker_config", {})
+
+    def size(info: dict[str, Any]) -> int:
+        return Qwen3TTSPromptEmbedsBuilder.estimate_prompt_len_from_additional_information(
+            {**info, "non_streaming_mode": [False]},
+            task_type="CustomVoice",
+            tokenize_prompt=lambda text: tokenizer(text, add_special_tokens=False)["input_ids"],
+            codec_language_id=talker_config.get("codec_language_id"),
+            spk_is_dialect=talker_config.get("spk_is_dialect"),
+        )
+
+    return size
+
+
+def qwen3_tts_talker_prompt_len(additional_information: Any, default_len: int, talker_model: str | None) -> int:
+    """The Qwen3-TTS talker prompt length for one request.
+
+    The prompt depends on the request: a language adds a codec row and an
+    instruct adds its own rows. Falls back to default_len (the deploy's
+    hf_overrides value) when the request or checkpoint cannot be read.
+    """
+    if not talker_model or not isinstance(additional_information, dict):
+        return default_len
+    return _qwen3_tts_prompt_sizer(talker_model)(additional_information)
+
+
+# The Qwen3-TTS talker reads only the reply's text: a Talker history scope or
+# handoff slice has nothing to act on, so admission refuses one.
+qwen3_5_thinker2qwen3_tts_async_chunk.takes_talker_history_scope = False  # type: ignore[attr-defined]
+qwen3_5_thinker2qwen3_tts_async_chunk.talker_prompt_len = qwen3_tts_talker_prompt_len  # type: ignore[attr-defined]
+
 # Run by the connector runtime once, before stage 0 serves.
 qwen2_5_omni_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "qwen2_5_omni")
 voxtral_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "voxtral")
 gemma4_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "gemma4")
 qwen3_5_thinker2talker_async_chunk_prepare = partial(prepare_text_thinker_handoff, "qwen3_5")
+qwen3_5_thinker2qwen3_tts_async_chunk_prepare = partial(
+    prepare_text_thinker_handoff, "qwen3_5", talker_kind=QWEN3_TTS_TALKER
+)
