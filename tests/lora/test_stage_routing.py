@@ -27,6 +27,7 @@ from vllm_omni.lora.stage_routing import (
     route_stage_lora_requests,
 )
 from vllm_omni.model_executor.models.text_thinker_talker.pipeline import (
+    TEXT_THINKER_QWEN3_TTS_QWEN3_5_PIPELINE,
     TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
     TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,
     TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
@@ -338,6 +339,7 @@ _TEXT_THINKER_PIPELINES = pytest.mark.parametrize(
     "pipeline",
     [
         TEXT_THINKER_TALKER_QWEN3_5_PIPELINE,
+        TEXT_THINKER_QWEN3_TTS_QWEN3_5_PIPELINE,
         TEXT_THINKER_TALKER_VOXTRAL_PIPELINE,
         TEXT_THINKER_TALKER_GEMMA4_PIPELINE,
         TEXT_THINKER_TALKER_QWEN2_5_OMNI_PIPELINE,

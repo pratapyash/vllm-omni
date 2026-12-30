@@ -3686,6 +3686,17 @@ class OrchestratorBase:
         del stage_id
         return bool(getattr(entry_request, "resumable", req_state.streaming.enabled))
 
+    def _entry_handoff_processor(self, entry_stage_id: int) -> Any:
+        """The entry stage's next-stage input processor (the async one under async_chunk), or None."""
+        entry_config = getattr(
+            getattr(self.stage_pools[entry_stage_id], "stage_vllm_config", None), "model_config", None
+        )
+        path = getattr(entry_config, "custom_process_next_stage_input_func", None)
+        if not path:
+            return None
+        module_path, func_name = path.rsplit(".", 1)
+        return getattr(importlib.import_module(module_path), func_name, None)
+
     async def _prewarm_async_chunk_stages(
         self,
         request_id: str,
@@ -3827,6 +3838,29 @@ class OrchestratorBase:
                 else:
                     base_input = {}
 
+                # A handoff whose talker prompt depends on the request (the
+                # Qwen3-TTS instruct rows) sizes the placeholder itself.
+                try:
+                    size_prompt = getattr(self._entry_handoff_processor(entry_stage_id), "talker_prompt_len", None)
+                except Exception:
+                    logger.exception("[Orchestrator] req=%s: could not import the handoff processor", request_id)
+                    size_prompt = None
+                if callable(size_prompt) and next_stage_id == entry_stage_id + 1:
+                    next_model_config = getattr(next_pool.stage_vllm_config, "model_config", None)
+                    try:
+                        # The first call reads the talker's tokenizer and
+                        # config: off the event loop.
+                        sized = await asyncio.to_thread(
+                            size_prompt,
+                            base_input.get("additional_information"),
+                            next_prompt_len,
+                            getattr(next_model_config, "model", None),
+                        )
+                    except Exception:
+                        logger.exception("[Orchestrator] req=%s: could not size the talker placeholder", request_id)
+                        sized = None
+                    if sized:
+                        next_prompt_len = int(sized)
                 base_input["prompt_token_ids"] = [0] * next_prompt_len
                 base_input["multi_modal_data"] = None
                 base_input["mm_processor_kwargs"] = None
@@ -4202,6 +4236,13 @@ class Orchestrator(OrchestratorBase):
         setting = read_talker_history_scope(prompt)
         if setting is None or final_stage_id <= entry_stage_id:
             return
+        processor = self._entry_handoff_processor(entry_stage_id)
+        asks_for_one = setting.scope != "full" or setting.handoff_slice
+        if asks_for_one and getattr(processor, "takes_talker_history_scope", True) is False:
+            raise OmniClientError(
+                "talker_history_scope and talker_handoff_slice do not apply to this pipeline: its talker "
+                "takes only the reply's text"
+            )
         if not self.async_chunk:
             raise OmniClientError(
                 "talker_history_scope and talker_handoff_slice need async_chunk; this deployment hands the "
@@ -4236,15 +4277,10 @@ class Orchestrator(OrchestratorBase):
             return None
         if final_stage_id <= entry_stage_id:
             raise OmniClientError("speak_text needs audio output; this request stops at its entry stage")
-        entry_config, talker_config = (
-            getattr(getattr(self.stage_pools[stage_id], "stage_vllm_config", None), "model_config", None)
-            for stage_id in (entry_stage_id, entry_stage_id + 1)
+        talker_config = getattr(
+            getattr(self.stage_pools[entry_stage_id + 1], "stage_vllm_config", None), "model_config", None
         )
-        path = getattr(entry_config, "custom_process_next_stage_input_func", None)
-        processor = None
-        if path:
-            module_path, func_name = path.rsplit(".", 1)
-            processor = getattr(importlib.import_module(module_path), func_name, None)
+        processor = self._entry_handoff_processor(entry_stage_id)
         if not getattr(processor, "supports_speak_text", False):
             raise OmniClientError("speak_text is not supported by this pipeline")
         # A processor that reads the key only off a plain decode would, under

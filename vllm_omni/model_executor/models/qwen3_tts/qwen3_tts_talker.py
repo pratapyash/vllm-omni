@@ -6,7 +6,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -42,6 +42,7 @@ from .prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
     has_tts_text_conditioning,
     resolve_x_vector_only,
+    text_input_is_complete,
 )
 from .qwen3_tts_code_predictor_vllm import Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM
 from .stream_decode import stream_ref_context_frames, talker_stream_decode_enabled
@@ -49,6 +50,18 @@ from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokeniz
 from .tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Encoder
 
 logger = init_logger(__name__)
+
+
+def talker_reply_is_empty(payload: dict[str, Any]) -> bool:
+    """Whether a prefill carries a reply with nothing to speak.
+
+    A text-thinker handoff says so with meta.talker_no_speech (an empty reply,
+    one that never leaves its reasoning, a tool-call-only turn, a handoff
+    failure); the same rule as qwen3_omni.talker_reply_is_empty.
+    """
+    meta = payload.get("meta") or {}
+    return bool(meta.get("talker_no_speech")) and not meta.get("resumable")
+
 
 _TRAILING_TEXT_COMPACT_MIN_FRAMES = 64
 _ASYNC_REF_CODES_PUBLISHED_KEY = "_qwen3_tts_ref_codes_published"
@@ -185,6 +198,27 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
     # forward returns backbone tensors; make_omni_output packages audio afterward.
     mrv2_forward_returns_tensor = True
+
+    # LoRA (per-request voice adapters). vLLM wraps the backbone's linear
+    # layers (self.model, vLLM's Qwen3Model) and sets one adapter mapping per
+    # step for the main forward, which runs every talker layer. The codec
+    # embedding and codec head are called outside that forward, so the talker
+    # declares no embedding modules. The code predictor runs outside it too, on
+    # plain nn.Linear layers: its keys are skipped rather than loaded into
+    # nothing. An adapter naming any other non-backbone module (text
+    # projection, speaker encoder) fails at load instead of being dropped.
+    supports_lora: ClassVar[Literal[True]] = True
+    embedding_modules: ClassVar[dict[str, str]] = {}
+    packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    lora_skip_prefixes: ClassVar[list[str]] = ["code_predictor."]
+    # The rest of vLLM's runtime SupportsLoRA protocol (a dense backbone).
+    is_3d_moe_weight: ClassVar[bool] = False
+    is_non_gated_moe: ClassVar[bool] = False
+    # Set by vLLM's LoRA manager when it wraps this model.
+    lora_manager: Any = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -373,6 +407,10 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         # the same req_id ordering that indexes sampling_metadata.
         self._req_x_vector_only: dict[str, bool | None] = {}
         self._batch_req_ids: list[str] = []
+        # Requests whose reply has nothing to speak (meta.talker_no_speech, set
+        # by a text-thinker handoff): the sampler ends each with the codec EOS
+        # at its first step, so no frame is decoded.
+        self._talker_no_speech_req_ids: set[str] = set()
         self._mrv2_silence_ban_mask: torch.Tensor | None = None
 
         # Keys that should stay on GPU in model_intermediate_buffer to avoid
@@ -810,6 +848,25 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
     # -------------------- preprocess / postprocess --------------------
 
+    def _append_stream_text(self, info: dict, tail, offset: int):
+        stream = info.get("input_stream")
+        if not isinstance(stream, dict):
+            return tail, offset, {}
+        meta = info["meta"]
+        projected = meta["qwen3_tts_text_projected"]
+        new_ids = stream["token_ids"][projected:]
+        add_eos = stream["final"] and not meta["qwen3_tts_text_eos_projected"]
+        updates = {}
+        if new_ids or add_eos:
+            rows = self._prompt_builder.build_streaming_text_update(new_ids, input_complete=add_eos)
+            rows = torch.cat((tail[offset:], rows.to(device=tail.device, dtype=tail.dtype)), dim=0)
+            tail, offset = rows, 0
+            updates = {
+                "qwen3_tts_text_projected": len(stream["token_ids"]),
+                "qwen3_tts_text_eos_projected": stream["final"],
+            }
+        return tail, offset, updates
+
     def preprocess(
         self,
         input_ids: torch.Tensor,
@@ -861,6 +918,14 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             # Subsequent chunks slice the buffer stored by the first round.
             is_first_prefill = not isinstance(prompt_embeds_buffer, torch.Tensor) or prompt_embeds_buffer.ndim != 2
             if is_first_prefill:
+                req_id = info_dict.get("req_id")
+                no_speech = getattr(self, "_talker_no_speech_req_ids", None)
+                if req_id is not None and no_speech is not None:
+                    if talker_reply_is_empty(payload):
+                        no_speech.add(req_id)
+                    else:
+                        # A reused request id must not inherit an earlier flag.
+                        no_speech.discard(req_id)
                 full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
                     self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
                 )
@@ -877,6 +942,12 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                         "codec_frame_valid": self._false_scalar(input_ids.device),
                     },
                 }
+                stream = info_dict.get("input_stream")
+                if isinstance(stream, dict):
+                    info_update["meta"].update(
+                        qwen3_tts_text_projected=len(stream["token_ids"]),
+                        qwen3_tts_text_eos_projected=stream["final"],
+                    )
                 if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0:
                     ref_code_buffer = ref_code.detach()
                     if not bool(getattr(self, "_use_v2_model_runner", False)):
@@ -947,7 +1018,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
         tail = hs.get("trailing_text")
         text_offset = max(0, int(meta.get("talker_text_offset", 0) or 0))
-        trailing_text_update = None
+        tail, text_offset, stream_updates = self._append_stream_text(info_dict, tail, text_offset)
+        trailing_text_update = tail if stream_updates else None
         if isinstance(tail, torch.Tensor) and tail.ndim == 2:
             tail_len = int(tail.shape[0])
             if text_offset < tail_len:
@@ -995,6 +1067,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             "mtp_inputs": (past_hidden, text_step),
             "meta": {
                 "talker_text_offset": int(next_text_offset),
+                **stream_updates,
                 "codec_streaming": codec_streaming,
                 "codec_frame_valid": (
                     (input_ids.reshape(-1)[-1] >= 0) & (input_ids.reshape(-1)[-1] < self._codebook_vocab_size)
@@ -1066,7 +1139,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
             tail = hs.get("trailing_text")
             text_offset = max(0, int(meta.get("talker_text_offset", 0) or 0))
-            trailing_text_update = None
+            tail, text_offset, stream_updates = self._append_stream_text(info_dict, tail, text_offset)
+            trailing_text_update = tail if stream_updates else None
             if isinstance(tail, torch.Tensor) and tail.ndim == 2:
                 tail_len = int(tail.shape[0])
                 if text_offset < tail_len:
@@ -1094,6 +1168,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             info_update: dict[str, Any] = {
                 "meta": {
                     "talker_text_offset": int(next_text_offset),
+                    **stream_updates,
                     "codec_streaming": codec_streaming,
                 },
             }
@@ -1756,6 +1831,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         text step and changes no per-request state (the non-streaming
         CustomVoice/VoiceDesign case after the first decode).
         """
+        if not text_input_is_complete(info):
+            return False
         hs = info.get("hidden_states")
         tail = hs.get("trailing_text") if isinstance(hs, dict) else None
         meta = info.get("meta")

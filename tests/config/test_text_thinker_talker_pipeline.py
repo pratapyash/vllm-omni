@@ -110,7 +110,7 @@ def test_stock_pipelines_are_untouched():
         stage.async_chunk_process_next_stage_input_func is None
         or "text_thinker_talker" not in stage.async_chunk_process_next_stage_input_func
         for key, pipeline in OMNI_PIPELINES.items()
-        if not key.startswith("text_thinker_talker_") and not callable(pipeline)
+        if not key.startswith(("text_thinker_talker_", "text_thinker_qwen3_tts_")) and not callable(pipeline)
         for stage in pipeline.stages
     )
 

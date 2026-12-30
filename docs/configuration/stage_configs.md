@@ -805,6 +805,33 @@ supply `mtp_sampling_params` and `get_mtp_seed(sampling_params)` for model-local
 (with `mtp_sample_steps` and `mtp_sample_vocab_size`) as needed. Qwen3-TTS retains
 its existing `talker_mtp` entry point for V1.
 
+### A text Thinker feeding the Qwen3-TTS talker
+
+`text_thinker_qwen3_tts_qwen3_5` (`vllm_omni/deploy/text_thinker_qwen3_tts_qwen3_5.yaml`)
+runs Qwen3.5 as stage 0 (text in, text out), the Qwen3-TTS CustomVoice talker as
+stage 1 and its Code2Wav as stage 2, on one GPU. Stages 1 and 2 set `model` to a
+Qwen3-TTS CustomVoice checkpoint, and the connector extra sets `talker_model` to
+the same checkpoint (the handoff reads its tokenizer).
+
+- The handoff sends the talker the reply's text as it is generated, as Qwen3-TTS
+  text ids (`input_stream` `{"token_ids": [...], "final": bool}`, the talker side
+  of vllm-project/vllm-omni#9799). The reasoning and tool calls are cut, as on the
+  Qwen3-Omni talker; a reply with nothing to speak is silent (the talker samples
+  only the codec end of speech until it stops, so no frame is decoded).
+- Per request, `additional_information` takes `speaker` (a name in the
+  checkpoint's `talker_config.spk_id`), `language` (default `Auto`) and an
+  optional `instruct`. `speak_text` speaks a given text, as on the Qwen3-Omni
+  pipelines.
+- The talker takes only the reply's text: a request with `talker_history_scope`
+  or `talker_handoff_slice` is refused (400).
+- Stage 1's `hf_overrides.async_chunk_prewarm_prompt_len` (10) is the talker
+  prompt with a language and no instruct. A request whose prompt differs (an
+  instruct, `Auto`) gets a placeholder sized from its own prompt.
+- The connector starts with a 12-frame first chunk and `talker_first_audio:
+  false`: a 1-frame first chunk leaves the listener waiting for the next
+  25-frame chunk, and `talker_first_audio` bypasses `initial_codec_chunk_frames`.
+- Voice adapters on stage 1: see [LoRA](../design/feature/lora.md#qwen3-tts-talker-voices).
+
 ### Selecting one or two Qwen3-TTS stages
 
 Choose the deployment profile explicitly with `--deploy-config`. The default

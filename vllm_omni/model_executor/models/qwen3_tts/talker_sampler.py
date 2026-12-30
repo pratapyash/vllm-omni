@@ -145,6 +145,16 @@ class Qwen3TTSTalkerSampler(OmniSampler):
 
     def __init__(self, base_sampler: Sampler, talker: Qwen3TTSTalkerForConditionalGeneration):
         super().__init__(base_sampler)
+        # Request ids whose reply has nothing to speak (meta.talker_no_speech),
+        # filled by the Talker's prefill. Each such request samples only the
+        # codec EOS, which is never decoded, until it stops: one step, or
+        # min_tokens steps when the stage sets min_tokens (the stop token does
+        # not end a request before it), so no audio frame is produced.
+        self._no_speech: set[str] = getattr(talker, "_talker_no_speech_req_ids", set())
+        # Forced steps left, by sampler slot; a slot's entry is dropped when a
+        # new request takes the slot, so a reused id or an abort leaves none.
+        self._no_speech_left: dict[int, int] = {}
+        self._min_tokens_by_slot = np.zeros(base_sampler.req_states.max_num_reqs, dtype=np.int64)
         self.vocab_size = int(base_sampler.sampling_states.vocab_size)
         self._fast = np.zeros(base_sampler.req_states.max_num_reqs, dtype=bool)
         # The Talker's codec mask buffer, read on the first call (once the model is on its device).
@@ -190,6 +200,8 @@ class Qwen3TTSTalkerSampler(OmniSampler):
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         base = self.base_sampler
         base.add_request(req_idx, sampling_params)
+        self._min_tokens_by_slot[req_idx] = int(getattr(sampling_params, "min_tokens", 0) or 0)
+        self._no_speech_left.pop(req_idx, None)
         if not self._enabled:
             return
         states = base.sampling_states
@@ -210,6 +222,9 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         )
 
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
+        return self._end_no_speech(self._call(logits, input_batch), input_batch)
+
+    def _call(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
         n = input_batch.num_reqs
         if self._enabled and logits.shape[0] == n and self._fast[input_batch.idx_mapping_np[:n]].all():
             return self._sample(logits, input_batch, n)
@@ -220,6 +235,47 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         if self.enabled:
             logits = logits.masked_fill(self._talker._codec_disallowed_mask, float("-inf"))
         return self.base_sampler(logits, input_batch)
+
+    def _end_no_speech(self, output: SamplerOutput, input_batch: InputBatch) -> SamplerOutput:
+        """Replace each no-speech request's sampled token with the codec EOS.
+
+        Rows that do not map one per request (speculative layouts) are left
+        alone. A row of an unfinished chunked prefill samples nothing that
+        counts, so it does not use up a forced step.
+        """
+        if not self._no_speech:
+            return output
+        eos = int(getattr(self._talker, "_codec_eos_token_id", -1))
+        if eos < 0:
+            return output
+        n = int(input_batch.num_reqs)
+        sampled = output.sampled_token_ids
+        if sampled.shape[0] != n:
+            return output
+        req_ids = list(input_batch.req_ids[:n])
+        rows = [row for row, req_id in enumerate(req_ids) if req_id in self._no_speech]
+        if not rows:
+            return output
+        sampled[torch.tensor(rows, dtype=torch.long, device=sampled.device), 0] = eos
+        seq_lens = input_batch.num_computed_prefill_tokens_np[:n] + input_batch.num_scheduled_tokens[:n]
+        unfinished = seq_lens < input_batch.prefill_len_np[:n]
+        for row in rows:
+            if unfinished[row]:
+                continue
+            req_id, slot = req_ids[row], int(input_batch.idx_mapping_np[row])
+            left = self._no_speech_left.get(slot)
+            if left is None:
+                left = max(1, self._min_tokens(slot))
+            left -= 1
+            if left <= 0:
+                self._no_speech.discard(req_id)
+                self._no_speech_left.pop(slot, None)
+            else:
+                self._no_speech_left[slot] = left
+        return output
+
+    def _min_tokens(self, req_idx: int) -> int:
+        return int(self._min_tokens_by_slot[req_idx])
 
     def _sample(self, logits: torch.Tensor, input_batch: InputBatch, n: int) -> SamplerOutput:
         base = self.base_sampler
