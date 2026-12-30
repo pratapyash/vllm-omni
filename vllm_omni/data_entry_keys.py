@@ -202,6 +202,9 @@ class OmniPayload(TypedDict, total=False):
     speaker: Any
     language: Any
     request_id: str
+    input_stream: dict[str, Any]
+    task_type: list[str]
+    instruct: list[str]
     additional_information: dict[str, Any]
 
 
@@ -342,6 +345,11 @@ class OmniPayloadStruct(_StructBase):
     speaker: list[str] | str | None = None
     language: list[str] | str | None = None
     request_id: str | None = None
+    # Qwen3-TTS request fields a text-thinker handoff sends: the reply's text
+    # so far as {"token_ids": [...], "final": bool}, the task and the instruct.
+    input_stream: dict[str, Any] | None = None
+    task_type: list[str] | None = None
+    instruct: list[str] | None = None
     additional_information: dict[str, Any] | None = None
     past_key_values: list[int] | None = None
     kv_metadata: dict[str, Any] | None = None
