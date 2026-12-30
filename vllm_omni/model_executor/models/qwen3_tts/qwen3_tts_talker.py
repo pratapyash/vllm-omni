@@ -24,8 +24,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, 
 from vllm.multimodal.audio import AudioResampler
 from vllm.sequence import IntermediateTensors
 
-from vllm_omni.data_entry_keys import OmniPayload, unflatten_payload
-from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.data_entry_keys import OmniPayload
 from vllm_omni.model_executor.models.common.ecapa_tdnn import ECAPATimeDelayNet
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
 from vllm_omni.utils.device_copy import DeviceStager, index_to_device, to_device_nonblocking
@@ -39,7 +38,6 @@ from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
 from .first_audio import talker_first_audio_enabled
-from .input_stream import Qwen3TTSTextInput
 from .prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
     has_tts_text_conditioning,
@@ -849,69 +847,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs=mm)
 
     # -------------------- preprocess / postprocess --------------------
-
-    @staticmethod
-    def create_input_stream(request, vllm_config: VllmConfig) -> Qwen3TTSTextInput:
-        """Validate native text input before scheduler admission, without model weights."""
-        info = unflatten_payload(deserialize_additional_information(request.additional_information))
-        if request.model_intermediate_buffer:
-            for key, value in request.model_intermediate_buffer.items():
-                if isinstance(value, dict) and isinstance(info.get(key), dict):
-                    info[key] = {**info[key], **value}
-                else:
-                    info[key] = value
-        stream = info.get("input_stream")
-        if not isinstance(stream, dict):
-            raise ValueError("Qwen3-TTS input_stream requires token_ids and optional final")
-        tokens = stream.get("token_ids")
-        if not tokens:
-            raise ValueError("An input stream requires at least one initial token")
-        task = info.get("task_type", ["CustomVoice"])
-        task = task[0] if isinstance(task, list) and task else task
-        mode = info.get("non_streaming_mode", False)
-        mode = mode[0] if isinstance(mode, list) and mode else mode
-        if task != "CustomVoice" or mode is True:
-            raise ValueError("Input streaming requires interleaved CustomVoice")
-        model_config = vllm_config.model_config
-        if (
-            request.resumable
-            or not model_config.use_v2_model_runner
-            or vllm_config.num_speculative_tokens
-            or vllm_config.cache_config.enable_prefix_caching
-            or vllm_config.parallel_config.tensor_parallel_size != 1
-            or vllm_config.parallel_config.pipeline_parallel_size != 1
-            or vllm_config.parallel_config.data_parallel_size != 1
-        ):
-            raise ValueError(
-                "Input streaming requires MRv2, TP=PP=DP=1, no resumable prompt, prefix cache or speculation"
-            )
-        capacity = min(request.max_tokens - 1, model_config.max_model_len - request.num_prompt_tokens - 1)
-        return Qwen3TTSTextInput(
-            tokens,
-            capacity,
-            final=stream.get("final", False),
-            vocab_size=model_config.hf_config.talker_config.text_vocab_size,
-        )
-
-    def apply_text_input_update(self, runtime: dict, payload: dict, *, replace: bool = False) -> None:
-        """Install a full text snapshot or append a scheduler-validated delta."""
-        update = payload.pop("input_stream_update", None)
-        if update is None:
-            return
-        runtime.pop("input_stream_update", None)
-        if replace:
-            runtime["input_stream"] = stream = dict(runtime.get("input_stream", {}))
-            stream["token_ids"] = list(update["token_ids"])
-        else:
-            # MRv2 re-admits preempted requests through scheduled_new_reqs;
-            # add_requests installs a full snapshot before any cached delta.
-            # Covered by test_text_input_preemption_resends_latest_input and
-            # test_async_real_preemption_drains_inflight_output_before_readmission.
-            if "input_stream" not in runtime:
-                raise RuntimeError("Cannot apply a text input delta without an installed input_stream snapshot")
-            stream = runtime["input_stream"]
-            stream["token_ids"].extend(update["token_ids"])
-        stream["final"] = update["final"]
 
     def _append_stream_text(self, info: dict, tail, offset: int):
         stream = info.get("input_stream")

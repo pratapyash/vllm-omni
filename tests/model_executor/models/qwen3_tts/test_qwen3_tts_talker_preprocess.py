@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.qwen3_tts.input_stream import Qwen3TTSTextInput
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     NORMALIZED_REF_AUDIO_KEY,
     PRECOMPUTED_REF_CODE_KEY,
@@ -240,18 +239,26 @@ def test_native_initial_and_appended_text_share_the_projected_table():
     torch.testing.assert_close(prompt[-1], builder._projected_text_table[31] + 8.0)
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_active_text_queue_consumes_body_then_eos_once_and_keeps_the_same_prompt(batched):
+def _deliver(buffer: OmniIntermediateBuffer, token_ids: list[int], final: bool) -> None:
+    """A stage-0 chunk as the native data plane merges it: the whole reply so far."""
+    buffer.update(0, {"input_stream": {"token_ids": list(token_ids), "final": final}})
+
+
+def _streaming_talker():
     model = _make_minimal_talker()
     model.eager_frames_active = True
     model._prompt_builder = _make_custom_voice_builder()
     model.embed_input_ids = lambda ids: torch.zeros((*ids.shape, 4), dtype=torch.bfloat16)
+    return model
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_active_text_queue_consumes_body_then_eos_once_and_keeps_the_same_prompt(batched):
+    model = _streaming_talker()
     buffer = OmniIntermediateBuffer(1)
     runtime: dict[str, Any] = {"req_id": "request", "speaker": ["vivian"]}
     buffer.buffers[0] = runtime
-    model.apply_text_input_update(
-        runtime, {"input_stream_update": {"token_ids": [31, 32], "final": False}}, replace=True
-    )
+    _deliver(buffer, [31, 32], False)
     expected_prompt, _, _, _ = model._prompt_builder.build_prompt_embeds(
         task_type="CustomVoice", info_dict=dict(runtime)
     )
@@ -263,7 +270,7 @@ def test_active_text_queue_consumes_body_then_eos_once_and_keeps_the_same_prompt
     assert original_prompt.shape == expected_prompt.shape
     assert torch.equal(original_prompt[-1], torch.full((4,), 39.0))
     assert runtime["meta"]["qwen3_tts_text_projected"] == 2
-    model.apply_text_input_update(runtime, {"input_stream_update": {"token_ids": [33], "final": False}})
+    _deliver(buffer, [31, 32, 33], False)
 
     def decode(expected):
         if batched:
@@ -281,26 +288,18 @@ def test_active_text_queue_consumes_body_then_eos_once_and_keeps_the_same_prompt
     decode(32)
     decode(33)
     assert not model.eager_decode_settled(runtime)
-    model.apply_text_input_update(runtime, {"input_stream_update": {"token_ids": [], "final": True}})
+    # The final chunk may add no id: it only closes the input.
+    _deliver(buffer, [31, 32, 33], True)
     decode(101)
     decode(0)
     assert model.eager_decode_settled(runtime)
 
 
-@pytest.mark.parametrize("final", [False, True])
-def test_reinstalled_text_snapshot_preserves_projection_and_consumption(final):
-    from vllm_omni.worker_v2.model_states.mtp_model_state import _snapshot_runtime
-
-    model = _make_minimal_talker()
-    model.eager_frames_active = True
-    model._prompt_builder = _make_custom_voice_builder()
-    model.embed_input_ids = lambda ids: torch.zeros((*ids.shape, 4), dtype=torch.bfloat16)
-    stream = Qwen3TTSTextInput([31, 32, 33], 8, 128, final=final)
+def test_a_redelivered_snapshot_is_not_projected_twice():
+    model = _streaming_talker()
     buffer = OmniIntermediateBuffer(1)
     buffer.buffers[0] = {"req_id": "request", "speaker": ["vivian"]}
-    model.apply_text_input_update(
-        buffer.buffers[0], {"input_stream_update": stream.take_update(reset=True)}, replace=True
-    )
+    _deliver(buffer, [31, 32, 33], False)
     prompt, _, _, _ = model._prompt_builder.build_prompt_embeds(
         task_type="CustomVoice", info_dict=dict(buffer.buffers[0])
     )
@@ -315,43 +314,27 @@ def test_reinstalled_text_snapshot_preserves_projection_and_consumption(final):
         buffer.update(0, updates)
 
     decode(32)
-    restored = _snapshot_runtime(buffer.buffers[0])
-    buffer.buffers[0] = restored
-    meta = restored["meta"]
-    trailing = restored["hidden_states"]["trailing_text"]
-    model.apply_text_input_update(restored, {"input_stream_update": stream.take_update(reset=True)}, replace=True)
-    assert restored["meta"] is meta
-    assert restored["hidden_states"]["trailing_text"] is trailing
-    assert meta["qwen3_tts_text_projected"] == 3
-    assert meta["talker_text_offset"] == 1
-    assert meta["qwen3_tts_text_eos_projected"] is final
+    _deliver(buffer, [31, 32, 33], False)
+    assert buffer.buffers[0]["meta"]["qwen3_tts_text_projected"] == 3
     decode(33)
-    if not final:
-        stream.append([34], final=True)
-        model.apply_text_input_update(restored, {"input_stream_update": stream.take_update(reset=False)})
-        decode(34)
+    _deliver(buffer, [31, 32, 33, 34], True)
+    decode(34)
     decode(101)
-    model.apply_text_input_update(restored, {"input_stream_update": stream.take_update(reset=True)}, replace=True)
     decode(0)
 
 
-def test_text_appended_during_chunked_prefill_is_consumed_only_after_prefill():
-    model = _make_minimal_talker()
-    model.eager_frames_active = True
-    model._prompt_builder = _make_custom_voice_builder()
-    model.embed_input_ids = lambda ids: torch.zeros((*ids.shape, 4), dtype=torch.bfloat16)
+def test_text_delivered_during_chunked_prefill_is_consumed_only_after_prefill():
+    model = _streaming_talker()
     buffer = OmniIntermediateBuffer(1)
     runtime: dict[str, Any] = {"req_id": "request", "speaker": ["vivian"]}
     buffer.buffers[0] = runtime
-    model.apply_text_input_update(
-        runtime, {"input_stream_update": {"token_ids": [31, 32], "final": False}}, replace=True
-    )
+    _deliver(buffer, [31, 32], False)
     _, first_chunk, updates = model.preprocess(
         torch.zeros(2, dtype=torch.long), None, **runtime, _omni_is_prefill=True, _omni_num_computed_tokens=0
     )
     buffer.update(0, updates)
     prompt = runtime["embed"]["prefill"]
-    model.apply_text_input_update(runtime, {"input_stream_update": {"token_ids": [33], "final": True}})
+    _deliver(buffer, [31, 32, 33], True)
     _, last_chunk, updates = model.preprocess(
         torch.zeros(len(prompt) - 2, dtype=torch.long), None, **runtime, _omni_is_prefill=True
     )
@@ -366,28 +349,6 @@ def test_text_appended_during_chunked_prefill_is_consumed_only_after_prefill():
         buffer.update(0, updates)
     assert runtime["embed"]["prefill"] is prompt
     assert runtime["meta"]["qwen3_tts_text_eos_projected"]
-
-
-@pytest.mark.parametrize("channel", ["additional", "native"])
-def test_text_updates_do_not_mutate_the_initial_request_payload(channel):
-    model = _make_minimal_talker()
-    initial = {"token_ids": [31], "final": False}
-    request = SimpleNamespace(
-        req_id="request",
-        mm_features=[],
-        additional_information={"input_stream": initial} if channel == "additional" else None,
-        model_intermediate_buffer={"input_stream": initial} if channel == "native" else None,
-    )
-    buffer = OmniIntermediateBuffer(1)
-    buffer.add_request(0, request)
-    runtime = buffer.buffers[0]
-    snapshot = {"token_ids": [31], "final": False}
-    model.apply_text_input_update(runtime, {"input_stream_update": snapshot}, replace=True)
-    model.apply_text_input_update(runtime, {"input_stream_update": {"token_ids": [32], "final": True}})
-    assert initial == {"token_ids": [31], "final": False}
-    assert snapshot == {"token_ids": [31], "final": False}
-    assert runtime["input_stream"] == {"token_ids": [31, 32], "final": True}
-    assert "input_stream_update" not in runtime
 
 
 def test_single_token_prefill_uses_prefill_path():

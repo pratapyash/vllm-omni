@@ -540,6 +540,10 @@ class Qwen3TTSLayout:
         self.placeholder_ids = list(placeholder_ids)
         self.sent = 0
         self.started = False
+        # The ids last sent, and whether a payload has said final: the talker
+        # appends its text EOS only on a final snapshot.
+        self.last_ids: list[int] = []
+        self.closed = False
 
     def first_chunk(self, qwen_ids: Sequence[int]) -> Qwen3TTSChunk:
         """Chunk 0 for the ids known so far; it does not advance the layout."""
@@ -558,7 +562,15 @@ class Qwen3TTSLayout:
                 return None
             chunk = Qwen3TTSChunk(token_ids=list(qwen_ids), first=False)
         self.sent = len(qwen_ids)
+        self.last_ids = list(chunk.token_ids)
+        self.closed = is_finished or chunk.no_speech
         return chunk
+
+    def close(self) -> Qwen3TTSChunk:
+        """A final snapshot of the ids already sent, for a reply whose text can
+        no longer be bridged: the talker ends on the text it has."""
+        self.closed = True
+        return Qwen3TTSChunk(token_ids=list(self.last_ids), first=False)
 
 
 def _request_list_entry(request: Any, key: str) -> list[Any] | None:
@@ -777,6 +789,9 @@ def _step(state: _HandoffState, request: Any, request_id: Any, is_finished: bool
                 state.chunk0_sent = True
             return payload
     if state.chunk0_sent:
+        layout = state.layout
+        if is_finished and isinstance(layout, Qwen3TTSLayout) and not layout.closed:
+            return _chunk_payload(layout.close(), True, None)
         return None
     # The Talker's prefill needs chunk 0 before the request ends: send an
     # empty reply, which it answers with silence. Nothing is read off the

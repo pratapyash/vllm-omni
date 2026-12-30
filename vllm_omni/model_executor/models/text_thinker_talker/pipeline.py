@@ -126,8 +126,8 @@ TEXT_THINKER_TALKER_QWEN3_5_PIPELINE = _pipeline(
 #   * stage 1 sets hf_overrides.async_chunk_prewarm_prompt_len to the talker
 #     prompt with a language and no instruct (10 rows); a request with an
 #     instruct gets a placeholder sized from its own prompt.
-#   * stage 1 sets no min_tokens above 1: a reply with nothing to speak ends
-#     with the codec EOS at the first step.
+#   * a reply with nothing to speak samples only the codec EOS until it stops
+#     (min_tokens steps), so no frame is decoded.
 # The Qwen3-TTS pipeline names its talker class at the pipeline level, so
 # the stage carries it here (this pipeline's default is the stage-0 class).
 _QWEN3_TTS_TALKER_STAGE = replace(

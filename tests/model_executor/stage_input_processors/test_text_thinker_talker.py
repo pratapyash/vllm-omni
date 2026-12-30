@@ -1448,3 +1448,28 @@ def test_qwen3_tts_snapshots_replace_on_the_data_plane(qwen3_tts, qwen3_5):
         merged = plane._accumulate_payload("r", to_dict(payload))
     assert merged["input_stream"]["token_ids"] == _encode(qwen3_tts.tokenizer, REPLY)
     assert merged["input_stream"]["final"] is True
+
+
+def test_qwen3_tts_failure_after_chunk0_still_closes_the_input(qwen3_tts, qwen3_5, monkeypatch):
+    """The talker appends its text EOS only on a final snapshot: a bridge that
+    fails mid-reply must still end the input when the reply ends."""
+    ids = [*_encode(qwen3_5.tokenizer, REPLY), qwen3_5.ids["<|im_end|>"]]
+    manager = _Manager(qwen3_tts.path, qwen3_5.path)
+    process = ttt.qwen3_5_thinker2qwen3_tts_async_chunk
+    sent = []
+    for end in range(1, len(ids) + 1):
+        payload = process(manager, None, _tts_request(ids[:end]), is_finished=end == len(ids))
+        if payload is not None:
+            sent.append(payload)
+            if len(sent) == 2:
+                state = manager.request_payload["r"][ttt._STATE_KEY]
+
+                def broken(*args, **kwargs):
+                    raise RuntimeError("boom")
+
+                monkeypatch.setattr(state.bridge, "step", broken)
+    last = sent[-1]
+    assert last.input_stream["final"] is True
+    assert last.input_stream["token_ids"] == sent[1].input_stream["token_ids"]
+    assert last.meta.finished.item() is True
+    assert all(p.input_stream["final"] is False for p in sent[:-1])

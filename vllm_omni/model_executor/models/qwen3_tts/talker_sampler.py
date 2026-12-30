@@ -151,7 +151,9 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         # min_tokens steps when the stage sets min_tokens (the stop token does
         # not end a request before it), so no audio frame is produced.
         self._no_speech: set[str] = getattr(talker, "_talker_no_speech_req_ids", set())
-        self._no_speech_left: dict[str, int] = {}
+        # Forced steps left, by sampler slot; a slot's entry is dropped when a
+        # new request takes the slot, so a reused id or an abort leaves none.
+        self._no_speech_left: dict[int, int] = {}
         self._min_tokens_by_slot = np.zeros(base_sampler.req_states.max_num_reqs, dtype=np.int64)
         self.vocab_size = int(base_sampler.sampling_states.vocab_size)
         self._fast = np.zeros(base_sampler.req_states.max_num_reqs, dtype=bool)
@@ -199,6 +201,7 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         base = self.base_sampler
         base.add_request(req_idx, sampling_params)
         self._min_tokens_by_slot[req_idx] = int(getattr(sampling_params, "min_tokens", 0) or 0)
+        self._no_speech_left.pop(req_idx, None)
         if not self._enabled:
             return
         states = base.sampling_states
@@ -259,16 +262,16 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         for row in rows:
             if unfinished[row]:
                 continue
-            req_id = req_ids[row]
-            left = self._no_speech_left.get(req_id)
+            req_id, slot = req_ids[row], int(input_batch.idx_mapping_np[row])
+            left = self._no_speech_left.get(slot)
             if left is None:
-                left = max(1, self._min_tokens(int(input_batch.idx_mapping_np[row])))
+                left = max(1, self._min_tokens(slot))
             left -= 1
             if left <= 0:
                 self._no_speech.discard(req_id)
-                self._no_speech_left.pop(req_id, None)
+                self._no_speech_left.pop(slot, None)
             else:
-                self._no_speech_left[req_id] = left
+                self._no_speech_left[slot] = left
         return output
 
     def _min_tokens(self, req_idx: int) -> int:

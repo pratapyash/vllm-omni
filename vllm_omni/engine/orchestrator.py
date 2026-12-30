@@ -3686,6 +3686,17 @@ class OrchestratorBase:
         del stage_id
         return bool(getattr(entry_request, "resumable", req_state.streaming.enabled))
 
+    def _entry_handoff_processor(self, entry_stage_id: int) -> Any:
+        """The entry stage's next-stage input processor (the async one under async_chunk), or None."""
+        entry_config = getattr(
+            getattr(self.stage_pools[entry_stage_id], "stage_vllm_config", None), "model_config", None
+        )
+        path = getattr(entry_config, "custom_process_next_stage_input_func", None)
+        if not path:
+            return None
+        module_path, func_name = path.rsplit(".", 1)
+        return getattr(importlib.import_module(module_path), func_name, None)
+
     async def _prewarm_async_chunk_stages(
         self,
         request_id: str,
@@ -3829,11 +3840,18 @@ class OrchestratorBase:
 
                 # A handoff whose talker prompt depends on the request (the
                 # Qwen3-TTS instruct rows) sizes the placeholder itself.
-                size_prompt = getattr(self._entry_handoff_processor(entry_stage_id), "talker_prompt_len", None)
+                try:
+                    size_prompt = getattr(self._entry_handoff_processor(entry_stage_id), "talker_prompt_len", None)
+                except Exception:
+                    logger.exception("[Orchestrator] req=%s: could not import the handoff processor", request_id)
+                    size_prompt = None
                 if callable(size_prompt) and next_stage_id == entry_stage_id + 1:
                     next_model_config = getattr(next_pool.stage_vllm_config, "model_config", None)
                     try:
-                        sized = size_prompt(
+                        # The first call reads the talker's tokenizer and
+                        # config: off the event loop.
+                        sized = await asyncio.to_thread(
+                            size_prompt,
                             base_input.get("additional_information"),
                             next_prompt_len,
                             getattr(next_model_config, "model", None),
@@ -4204,17 +4222,6 @@ class Orchestrator(OrchestratorBase):
             ):
                 return stage_id
         return None
-
-    def _entry_handoff_processor(self, entry_stage_id: int) -> Any:
-        """The entry stage's next-stage input processor (the async one under async_chunk), or None."""
-        entry_config = getattr(
-            getattr(self.stage_pools[entry_stage_id], "stage_vllm_config", None), "model_config", None
-        )
-        path = getattr(entry_config, "custom_process_next_stage_input_func", None)
-        if not path:
-            return None
-        module_path, func_name = path.rsplit(".", 1)
-        return getattr(importlib.import_module(module_path), func_name, None)
 
     def _check_talker_history_scope(self, prompt: Any, entry_stage_id: int, final_stage_id: int) -> None:
         """Raise OmniClientError when this deployment cannot serve the request's Talker history scope.

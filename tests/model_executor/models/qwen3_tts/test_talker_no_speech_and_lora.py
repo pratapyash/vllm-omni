@@ -148,3 +148,22 @@ def test_converter_refuses_a_missing_projection_or_layer_count(tmp_path):
     source = _trainer_adapter(tmp_path / "ok", 2)
     with pytest.raises(ValueError, match="talker has 3"):
         convert_qwen3_tts_voice_adapter(source, tmp_path / "peft2", num_layers=3)
+
+
+def test_a_new_request_in_the_slot_starts_a_fresh_countdown():
+    """An abort between the forced steps leaves a countdown; the slot's next
+    request (same or reused id) must get the full min_tokens steps again."""
+    no_speech = {"silent"}
+    sampler = _sampler(no_speech, {0: 2})
+    sampler.base_sampler = SimpleNamespace(add_request=lambda req_idx, params: None)
+    sampler._enabled = False
+    batch = _batch(["silent"])
+    sampler._end_no_speech(_output([9]), batch)
+    assert sampler._no_speech_left == {0: 1}
+    # Aborted here; the slot is reused by a new request with the same id.
+    sampler.add_request(0, SimpleNamespace(min_tokens=2))
+    assert sampler._no_speech_left == {}
+    sampler._end_no_speech(_output([9]), batch)
+    assert no_speech == {"silent"}
+    sampler._end_no_speech(_output([9]), batch)
+    assert no_speech == set()
